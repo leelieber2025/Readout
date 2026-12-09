@@ -37,6 +37,11 @@ from readout.models import (  # noqa: E402
 FIXTURE = ROOT / "tests" / "fixtures" / "phonon-voices.jsonl"
 
 
+def fixture_bytes() -> bytes:
+    """The pinned voices.jsonl uses LF. A Windows checkout may have added CR."""
+    return FIXTURE.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+
+
 def _pin(relpath: str, payload: bytes, engine: str) -> PinnedFile:
     return PinnedFile(
         relpath,
@@ -72,7 +77,7 @@ class VoiceCatalogTests(unittest.TestCase):
         self.assertTrue(derived.endswith(b"\n"))
 
     def test_pinned_source_matches_the_1_1_0_catalog(self) -> None:
-        source = FIXTURE.read_bytes()
+        source = fixture_bytes()
         self.assertEqual(len(source), VOICES_JSONL_SIZE)
         self.assertEqual(hashlib.sha256(source).hexdigest(), VOICES_JSONL_SHA256)
         pin = next(item for item in FILES if item.relpath == VOICES_JSONL_RELPATH)
@@ -101,7 +106,7 @@ class VoiceCatalogTests(unittest.TestCase):
             home = Path(tmp)
             dest = home / "models" / VOICES_JSONL_RELPATH
             dest.parent.mkdir(parents=True)
-            dest.write_bytes(FIXTURE.read_bytes())
+            dest.write_bytes(fixture_bytes())
             stale = home / "models" / "phonon" / "voices.en.jsonl"
             stale.write_bytes(b'{"name":"Easton","filename":"voices/x.safetensors"}\n')
             self.assertFalse(catalog_ok(home))
