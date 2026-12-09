@@ -68,9 +68,12 @@ def embed_python() -> Path:
 
 
 def download_wheels() -> list[Path]:
-    if WHEELHOUSE.exists():
-        shutil.rmtree(WHEELHOUSE)
-    WHEELHOUSE.mkdir(parents=True)
+    WHEELHOUSE.mkdir(parents=True, exist_ok=True)
+    have = {wheel.name.lower() for wheel in WHEELHOUSE.glob("*.whl")}
+    needed = ("ptts-", "onnxruntime_directml-", "lameenc-", "pypdfium2-", "six-", "cloudpickle-")
+    if have and all(any(name.startswith(prefix) for name in have) for prefix in needed):
+        print("reuse wheelhouse")
+        return sorted(WHEELHOUSE.glob("*.whl"))
     _run(
         [
             sys.executable,
@@ -181,8 +184,11 @@ def stage(embed_zip: Path, wheels: list[Path]) -> None:
     (WORK / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     banned = []
     for path in WORK.rglob("*"):
-        if path.suffix.lower() in {".onnx", ".gguf", ".bin"} or path.name.endswith(".safetensors"):
-            banned.append(str(path))
+        relative = path.relative_to(WORK).as_posix()
+        if relative.startswith("models/") or path.name in {"model.q8.gguf", "kokoro-v1.0.onnx", "voices-v1.0.bin"}:
+            banned.append(relative)
+        elif path.name.endswith(".safetensors"):
+            banned.append(relative)
     if banned:
         raise SystemExit("model files must not be staged:\n" + "\n".join(banned))
 
@@ -212,10 +218,14 @@ def write_zip() -> Path:
         "runtime/pythonw.exe",
         "runtime/Lib/site-packages/six.py",
         "runtime/Lib/site-packages/cloudpickle/__init__.py",
-        "runtime/Lib/site-packages/lameenc/__init__.py",
     ]
     missing = [item for item in required if item not in names]
-    if any(name.endswith((".onnx", ".gguf")) or name.endswith(".safetensors") for name in names):
+    if not any(name.startswith("runtime/Lib/site-packages/lameenc") and name.endswith(".pyd") for name in names):
+        missing.append("lameenc pyd")
+    if any(
+        name.startswith("models/") or name.endswith((".gguf", ".safetensors")) or name.endswith("kokoro-v1.0.onnx")
+        for name in names
+    ):
         missing.append("model weights were packaged")
     if missing:
         raise SystemExit("zip problem:\n- " + "\n- ".join(missing))

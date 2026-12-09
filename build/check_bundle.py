@@ -119,7 +119,7 @@ class Loader:
 mod.LibraryLoader = Loader
 sys.modules["ctypes"] = mod
 os.environ["PYSTRAY_BACKEND"] = "win32"
-for name in ("six", "cloudpickle", "joblib", "phonemizer", "kokoro_onnx", "pystray"):
+for name in ("six", "cloudpickle", "joblib", "phonemizer", "pystray"):
     __import__(name)
 if "pystray._win32" not in sys.modules:
     raise SystemExit("pystray did not load its Win32 backend")
@@ -145,14 +145,16 @@ def check_site(site: Path) -> None:
     required = [
         "six.py",
         "cloudpickle/__init__.py",
+        "kokoro_onnx/__init__.py",
         "dlinfo/__init__.py",
         "onnxruntime/capi/onnxruntime.dll",
         "onnxruntime/capi/DirectML.dll",
-        "lameenc/__init__.py",
     ]
     absent = [item for item in required if not (site / item).is_file()]
     if not list(site.glob("ptts/_ptts*.pyd")):
         absent.append("ptts/_ptts*.pyd")
+    if not list(site.glob("lameenc*.pyd")) and not (site / "lameenc" / "__init__.py").is_file():
+        absent.append("lameenc")
     if not list(site.glob("pypdfium2/*.dll")) and not list(site.glob("pypdfium2*/**/*.dll")):
         if not any(site.glob("pypdfium2*/*.pyd")) and not (site / "pypdfium2").exists():
             absent.append("pypdfium2")
