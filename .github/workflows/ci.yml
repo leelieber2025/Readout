@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test packages
+        run: python -m pip install --upgrade pip numpy lameenc python-docx
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Compile check
+        run: python -m compileall -f -q src tests build
+
+      - name: Package smoke (launcher)
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "MSVC C++ tools were not found" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $bat = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
+          cmd /c "`"$bat`" && cl /nologo /O2 /W3 /Fe:dist\ReadOut.exe launcher\readout.c user32.lib /link /SUBSYSTEM:WINDOWS && exit /b %ERRORLEVEL%"
+          if (-not (Test-Path dist\ReadOut.exe)) { throw "ReadOut.exe was not produced" }
+          $bytes = [System.IO.File]::ReadAllBytes("dist\ReadOut.exe")
+          if ($bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw "ReadOut.exe is not a PE executable" }
+          Write-Host "launcher smoke ok ($($bytes.Length) bytes)"
