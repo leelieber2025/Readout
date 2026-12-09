@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Fail the Windows build if a runtime import or declared dependency is missing."""
+
+from __future__ import annotations
+
+import email
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+def _normalize(name: str) -> str:
+    return name.lower().replace("_", "-")
+
+
+def _dist_name(text: str) -> str:
+    message = email.message_from_string(text)
+    return (message.get("Name") or "").strip()
+
+
+def installed(site: Path) -> dict[str, str]:
+    found = {}
+    for metadata in site.glob("*.dist-info/METADATA"):
+        name = _dist_name(metadata.read_text(encoding="utf-8", errors="replace"))
+        if name:
+            found[_normalize(name)] = name
+    return found
+
+
+def _applies(marker: str | None) -> bool:
+    if not marker:
+        return True
+    from packaging.markers import Marker, default_environment
+
+    environment = default_environment()
+    environment.update(
+        {
+            "sys_platform": "win32",
+            "platform_system": "Windows",
+            "platform_machine": "AMD64",
+            "os_name": "nt",
+            "python_version": "3.12",
+            "python_full_version": "3.12.10",
+            "extra": "",
+        }
+    )
+    return bool(Marker(marker).evaluate(environment))
+
+
+def missing_requirements(site: Path) -> list[str]:
+    from packaging.requirements import Requirement
+
+    have = installed(site)
+    missing = []
+    for metadata in sorted(site.glob("*.dist-info/METADATA")):
+        text = metadata.read_text(encoding="utf-8", errors="replace")
+        owner = _dist_name(text) or metadata.parent.name
+        message = email.message_from_string(text)
+        for raw in message.get_all("Requires-Dist") or []:
+            requirement = Requirement(raw)
+            if not _applies(str(requirement.marker) if requirement.marker else None):
+                continue
+            name = _normalize(requirement.name)
+            if name in have:
+                continue
+            if name == "onnxruntime" and "onnxruntime-directml" in have:
+                continue
+            missing.append(f"{owner} requires {raw}")
+    return missing
+
+
+def _native(path: Path) -> bool:
+    return any(child.suffix.lower() in {".pyd", ".dll"} for child in path.rglob("*"))
+
+
+def import_pure(site: Path) -> None:
+    scratch = site.parent / "_pure_import_check"
+    if scratch.exists():
+        shutil.rmtree(scratch)
+    scratch.mkdir()
+    for child in site.iterdir():
+        if child.suffix == ".dist-info":
+            continue
+        if child.is_dir() and _native(child):
+            continue
+        if child.is_file() and child.suffix.lower() in {".pyd", ".dll"}:
+            continue
+        target = scratch / child.name
+        if child.is_dir():
+            shutil.copytree(child, target)
+        else:
+            shutil.copy2(child, target)
+    script = r"""
+import os, sys, types
+import ctypes as real
+missing = {"WinDLL": real.CDLL, "WINFUNCTYPE": real.CFUNCTYPE, "HRESULT": real.c_long}
+class WinCtypes(types.ModuleType):
+    def __getattr__(self, name):
+        if name in missing:
+            return missing[name]
+        return getattr(real, name)
+mod = WinCtypes("ctypes")
+mod.__dict__.update(real.__dict__)
+class Fn:
+    def __call__(self, *a, **k):
+        return 0
+    def __getattr__(self, name):
+        return self
+class Dll:
+    def __getattr__(self, name):
+        return Fn()
+class Loader:
+    def __init__(self, dlltype):
+        pass
+    def __getattr__(self, name):
+        return Dll()
+mod.LibraryLoader = Loader
+sys.modules["ctypes"] = mod
+os.environ["PYSTRAY_BACKEND"] = "win32"
+for name in ("six", "cloudpickle", "joblib", "phonemizer", "pystray"):
+    __import__(name)
+if "pystray._win32" not in sys.modules:
+    raise SystemExit("pystray did not load its Win32 backend")
+print("win32-imports-ok")
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(scratch) + os.pathsep + env.get("PYTHONPATH", "")
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if completed.returncode != 0 or "win32-imports-ok" not in completed.stdout:
+        raise SystemExit("Windows-like imports failed:\n" + completed.stdout + completed.stderr)
+
+
+def check_site(site: Path) -> None:
+    missing = missing_requirements(site)
+    if missing:
+        raise SystemExit("missing Windows dependencies:\n- " + "\n- ".join(missing))
+    required = [
+        "six.py",
+        "cloudpickle/__init__.py",
+        "kokoro_onnx/__init__.py",
+        "dlinfo/__init__.py",
+        "onnxruntime/capi/onnxruntime.dll",
+        "onnxruntime/capi/DirectML.dll",
+    ]
+    absent = [item for item in required if not (site / item).is_file()]
+    if not list(site.glob("ptts/_ptts*.pyd")):
+        absent.append("ptts/_ptts*.pyd")
+    if not list(site.glob("lameenc*.pyd")) and not (site / "lameenc" / "__init__.py").is_file():
+        absent.append("lameenc")
+    if not list(site.glob("pypdfium2/*.dll")) and not list(site.glob("pypdfium2*/**/*.dll")):
+        if not any(site.glob("pypdfium2*/*.pyd")) and not (site / "pypdfium2").exists():
+            absent.append("pypdfium2")
+    if absent:
+        raise SystemExit("missing files:\n- " + "\n- ".join(absent))
+    import_pure(site)
+    print("runtime closure and Win32 imports ok")
+
+
+if __name__ == "__main__":
+    check_site(Path(sys.argv[1]))

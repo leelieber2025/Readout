@@ -1,0 +1,117 @@
+"""Resumable HTTP downloads. Uses the stdlib and the system proxy environment."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Callable
+
+from readout import __version__
+
+USER_AGENT = f"ReadOut/{__version__} (portable Windows TTS)"
+Progress = Callable[[str, int, int], None]
+
+
+class DownloadError(Exception):
+    pass
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _opener() -> urllib.request.OpenerDirector:
+    # ProxyHandler() with no args reads http_proxy / https_proxy / no_proxy.
+    proxies = urllib.request.getproxies()
+    return urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
+
+
+def download_verified(
+    url: str,
+    dest: Path,
+    expected_sha256: str,
+    progress: Progress | None = None,
+    cancel=None,
+    retries: int = 4,
+) -> None:
+    """Download ``url`` to ``dest``, resuming a ``.part`` file, then check SHA-256."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file() and sha256_file(dest) == expected_sha256.lower():
+        size = dest.stat().st_size
+        if progress:
+            progress(dest.name, size, size)
+        return
+    part = dest.with_name(dest.name + ".part")
+    last: Exception | None = None
+    for attempt in range(1, retries + 1):
+        if cancel is not None and cancel.is_set():
+            raise DownloadError(f"download cancelled: {dest.name}")
+        try:
+            _transfer(url, part, progress, cancel)
+            digest = sha256_file(part)
+            if digest != expected_sha256.lower():
+                part.unlink(missing_ok=True)
+                raise DownloadError(
+                    f"SHA-256 mismatch for {dest.name}: got {digest}, expected {expected_sha256}"
+                )
+            os.replace(part, dest)
+            return
+        except DownloadError:
+            raise
+        except Exception as exc:
+            last = exc
+            time.sleep(min(8, 2 ** (attempt - 1)))
+    raise DownloadError(f"download failed for {dest.name}: {last}")
+
+
+def _transfer(url: str, part: Path, progress: Progress | None, cancel) -> None:
+    existing = part.stat().st_size if part.is_file() else 0
+    headers = {"User-Agent": USER_AGENT}
+    if existing:
+        headers["Range"] = f"bytes={existing}-"
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        response = _opener().open(request, timeout=60)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 416 and existing:
+            return
+        raise
+    with response:
+        status = getattr(response, "status", None) or response.getcode()
+        if status == 200 and existing:
+            existing = 0
+        mode = "ab" if status == 206 else "wb"
+        total = _total_size(response, existing, status)
+        done = existing
+        with part.open(mode) as handle:
+            while True:
+                if cancel is not None and cancel.is_set():
+                    raise DownloadError(f"download cancelled: {part.name}")
+                block = response.read(256 * 1024)
+                if not block:
+                    break
+                handle.write(block)
+                done += len(block)
+                if progress:
+                    progress(part.name.removesuffix(".part"), done, total)
+
+
+def _total_size(response, existing: int, status: int) -> int:
+    if status == 206:
+        content_range = response.headers.get("Content-Range", "")
+        if "/" in content_range:
+            total = content_range.rsplit("/", 1)[-1]
+            if total.isdigit():
+                return int(total)
+    length = response.headers.get("Content-Length")
+    if length and length.isdigit():
+        return existing + int(length) if status == 206 else int(length)
+    return 0
