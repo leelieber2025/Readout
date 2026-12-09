@@ -12,7 +12,7 @@ Two engines. **Phonon 31M** is the default. **Kokoro 82M fp32** is there when yo
 
 ### Unzip and run
 
-1. Unzip `ReadOut-1.2.0-win-x64.zip` to a normal folder, for example `C:\Tools\ReadOut`. Avoid a very long path.
+1. Unzip `ReadOut-1.2.1-win-x64.zip` to a normal folder, for example `C:\Tools\ReadOut`. Avoid a very long path.
 2. Double-click `ReadOut.exe`.
 3. A blue play-button icon appears in the notification area. The first launch downloads both models (about 400 MB). The tray tooltip shows the file and percent. `readout.log` records the same progress and any hash or network error. When one engine's files are verified, that engine can be used even if the other download is still going or has failed.
 4. Copy English text, then press **Ctrl+Alt+R**.
@@ -71,7 +71,7 @@ The Linux test machine has the CPU build of ONNX Runtime only, so Kokoro reports
 
 ### Models, precision, and licenses
 
-The zip does not contain these files. The first launch downloads them into `models\` and checks the SHA-256 values below. The Models tray menu can repair a bad download or import a folder of files you copied by hand.
+The zip does not contain these files. The first launch downloads them into `models\` and checks the SHA-256 values below. Phonon files are fetched before Kokoro. One failed file does not cancel the rest; the tray reports every failure, and **Re-download / repair** retries only missing or bad files. TLS stays on: the Windows certificate store via `truststore`, or the bundled `certifi` roots if that cannot load. The Models tray menu can also import a folder of files you copied by hand.
 
 **Phonon 31M, default engine**
 
@@ -85,7 +85,7 @@ The zip does not contain these files. The first launch downloads them into `mode
 | URL | https://huggingface.co/gradium/phonon-31m-en/resolve/92741c5b07d085ff840e26fea8ce43110b87852f/model.q8.gguf |
 | Revision | `92741c5b07d085ff840e26fea8ce43110b87852f` (the commit `ptts` 0.8.1 pins as its default model) |
 | License | Apache-2.0 |
-| Voices | 37 English embeddings from https://huggingface.co/gradium/phonon-voices at `da6c9ec0d47be8df5c87c730a3aa97187f3229c3`, also Apache-2.0. Default voice **Easton**. |
+| Voices | 37 English embeddings from https://huggingface.co/gradium/phonon-voices at `da6c9ec0d47be8df5c87c730a3aa97187f3229c3`, also Apache-2.0. Default voice **Easton**. `models/phonon/voices.en.jsonl` is the English rows of that revision's `voices.jsonl` (12,934 bytes, SHA-256 `6156d80ef42d39e394ec02208a2663f292538d0301aa113310d374f828738522`), written only after the source file matches SHA-256 `874f34998ce581b94f2b8912aa015639f52b5fd62eba3ba11e1b64dcaed7d802`. |
 | Why this one | The model card's English blind test ranks phonon-31m-en above Kokoro (Elo 2098 vs 2043). The same ordering is what the request cited from the Artificial Analysis voice board (1114 vs 1064). It streams 24 kHz audio while it generates, the Windows wheel is a single self-contained binary extension, and the whole engine fits in the zip with no extra installer. |
 
 **Kokoro 82M v1.0, full precision, second engine**
@@ -106,7 +106,7 @@ Kokoro's phonemes come from the bundled **espeak-ng** (American or British Engli
 
 Both engines output mono 24 kHz audio. Speed `1` is each model's own pace. On Phonon, speeds away from 1 map to a small `duration_delta` clamped to ±0.5, which is the range the runtime recommends.
 
-The 1.2.0 zip does not include sample recordings or model weights.
+The 1.2.1 zip does not include sample recordings or model weights.
 
 ### Settings file
 
@@ -151,7 +151,7 @@ On a Linux machine with Python 3.10+, pip, and `x86_64-w64-mingw32-gcc` (`sudo a
 python3 build/build_windows.py
 ```
 
-The script downloads the official Windows embeddable CPython 3.12 and Windows-only wheels (`pip download --platform win_amd64 --only-binary=:all:`), compiles `ReadOut.exe`, and writes `dist/ReadOut-1.2.0-win-x64.zip`. It does not put model files in the zip. Python downloads are cached under `.cache/`.
+The script downloads the official Windows embeddable CPython 3.12 and Windows-only wheels (`pip download --platform win_amd64 --only-binary=:all:`), compiles `ReadOut.exe`, and writes `dist/ReadOut-1.2.1-win-x64.zip`. It does not put model files in the zip. Python downloads are cached under `.cache/`.
 
 Linux checks:
 
@@ -266,7 +266,7 @@ Kokoro 的音素来自打包进去的 **espeak-ng**（按音色 id 选美式或�
 
 两个引擎都是单声道 24 kHz。速度 `1` 是各自的默认语速。Phonon 上偏离 1 的速度会换成一个限制在 ±0.5 以内的 `duration_delta`，这是运行时建议的范围。
 
-1.2.0 的压缩包里不附带示例录音，也不附带模型权重。
+1.2.1 的压缩包里不附带示例录音，也不附带模型权重。
 
 ### 配置文件
 
@@ -311,7 +311,7 @@ Kokoro 的音素来自打包进去的 **espeak-ng**（按音色 id 选美式或�
 python3 build/build_windows.py
 ```
 
-脚本会下载 Windows 官方嵌入式 CPython 3.12 和仅限 Windows 的 wheel，编译 `ReadOut.exe`，并写出 `dist/ReadOut-1.2.0-win-x64.zip`。压缩包里没有模型文件。
+脚本会下载 Windows 官方嵌入式 CPython 3.12 和仅限 Windows 的 wheel，编译 `ReadOut.exe`，并写出 `dist/ReadOut-1.2.1-win-x64.zip`。压缩包里没有模型文件。
 
 在 Linux 上检查：
 

@@ -136,6 +136,7 @@ print("win32-imports-ok")
     )
     if completed.returncode != 0 or "win32-imports-ok" not in completed.stdout:
         raise SystemExit("Windows-like imports failed:\n" + completed.stdout + completed.stderr)
+    shutil.rmtree(scratch, ignore_errors=True)
 
 
 def check_site(site: Path) -> None:
@@ -149,6 +150,8 @@ def check_site(site: Path) -> None:
         "dlinfo/__init__.py",
         "onnxruntime/capi/onnxruntime.dll",
         "onnxruntime/capi/DirectML.dll",
+        "truststore/__init__.py",
+        "certifi/cacert.pem",
     ]
     absent = [item for item in required if not (site / item).is_file()]
     if not list(site.glob("ptts/_ptts*.pyd")):
@@ -161,7 +164,35 @@ def check_site(site: Path) -> None:
     if absent:
         raise SystemExit("missing files:\n- " + "\n- ".join(absent))
     import_pure(site)
+    import_tls(site)
     print("runtime closure and Win32 imports ok")
+
+
+def import_tls(site: Path) -> None:
+    """truststore and certifi are pure Python and must import from the staged tree."""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(site) + os.pathsep + env.get("PYTHONPATH", "")
+    script = r"""
+import os, ssl
+import truststore
+import certifi
+bundle = certifi.where()
+if not os.path.isfile(bundle):
+    raise SystemExit("certifi CA bundle missing: " + bundle)
+context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+if context.verify_mode == ssl.CERT_NONE or not context.check_hostname:
+    raise SystemExit("truststore context does not verify certificates")
+print("tls-libs-ok")
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if completed.returncode != 0 or "tls-libs-ok" not in completed.stdout:
+        raise SystemExit("truststore/certifi check failed:\n" + completed.stdout + completed.stderr)
 
 
 if __name__ == "__main__":

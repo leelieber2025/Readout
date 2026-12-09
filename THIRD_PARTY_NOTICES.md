@@ -22,6 +22,8 @@ ReadOut's own source is under the Apache License 2.0 (see `LICENSE`). The portab
 | `phonemizer` 3.6.0 | GPL-3.0-or-later. Used only to turn Kokoro text into phonemes. Source: https://github.com/bootphon/phonemizer |
 | espeak-ng shared library and data inside `espeakng-loader` 0.2.4 | GPL-3.0-or-later. Source: https://github.com/espeak-ng/espeak-ng |
 | CPython 3.12 Windows embeddable distribution | PSF License. https://docs.python.org/3/license.html |
+| `truststore` | MIT. Uses the operating-system certificate verifier so the embeddable Python build can validate `github.com`. https://github.com/sethmlarson/truststore |
+| `certifi` (Mozilla CA bundle) | MPL-2.0. Fallback trust store when `truststore` cannot be loaded. https://github.com/certifi/python-certifi |
 | `pypdfium2` (PDFium text extraction) | Apache-2.0 or BSD, as shipped in the wheel |
 | `python-docx` and `lxml` | MIT (`python-docx`); BSD (`lxml`) |
 | `lameenc` (LAME MP3 encoder) | GPL-2.0-or-later for LAME; the wheel license is included in its dist-info |
