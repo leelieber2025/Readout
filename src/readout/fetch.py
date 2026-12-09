@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Callable
 
 from readout import __version__
+from readout.sslutil import configure_ssl, ssl_context
 
 USER_AGENT = f"ReadOut/{__version__} (portable Windows TTS)"
 Progress = Callable[[str, int, int], None]
@@ -30,8 +31,13 @@ def sha256_file(path: Path) -> str:
 
 def _opener() -> urllib.request.OpenerDirector:
     # ProxyHandler() with no args reads http_proxy / https_proxy / no_proxy.
+    # The context keeps verification on: truststore (OS store) or certifi.
+    configure_ssl()
     proxies = urllib.request.getproxies()
-    return urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler(proxies),
+        urllib.request.HTTPSHandler(context=ssl_context()),
+    )
 
 
 def download_verified(

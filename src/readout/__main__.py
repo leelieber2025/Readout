@@ -35,6 +35,9 @@ def _crash(text: str) -> None:
 
 if __name__ == "__main__":
     try:
+        from readout.sslutil import configure_ssl
+
+        configure_ssl()
         from readout.logutil import enable_faulthandler
 
         home = os.environ.get("READOUT_HOME") or os.environ.get("KOLOREAD_HOME")

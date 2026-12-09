@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build ReadOut-1.2.0-win-x64.zip. Models are not included."""
+"""Build ReadOut-1.2.1-win-x64.zip. Models are not included."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ CACHE = ROOT / ".cache"
 WHEELHOUSE = CACHE / "wheelhouse-win"
 WORK = CACHE / "win-stage"
 DIST = ROOT / "dist"
-ZIP_NAME = "ReadOut-1.2.0-win-x64.zip"
+ZIP_NAME = "ReadOut-1.2.1-win-x64.zip"
 
 PACKAGES = [
     "numpy>=2.0.2,<3",
@@ -31,6 +31,8 @@ PACKAGES = [
     "pypdfium2",
     "python-docx",
     "lameenc",
+    "truststore",
+    "certifi",
 ]
 
 
@@ -70,7 +72,16 @@ def embed_python() -> Path:
 def download_wheels() -> list[Path]:
     WHEELHOUSE.mkdir(parents=True, exist_ok=True)
     have = {wheel.name.lower() for wheel in WHEELHOUSE.glob("*.whl")}
-    needed = ("ptts-", "onnxruntime_directml-", "lameenc-", "pypdfium2-", "six-", "cloudpickle-")
+    needed = (
+        "ptts-",
+        "onnxruntime_directml-",
+        "lameenc-",
+        "pypdfium2-",
+        "six-",
+        "cloudpickle-",
+        "truststore-",
+        "certifi-",
+    )
     if have and all(any(name.startswith(prefix) for name in have) for prefix in needed):
         print("reuse wheelhouse")
         return sorted(WHEELHOUSE.glob("*.whl"))
@@ -102,7 +113,7 @@ def download_wheels() -> list[Path]:
             wheel.unlink()
     wheels = sorted(WHEELHOUSE.glob("*.whl"))
     names = [wheel.name.lower() for wheel in wheels]
-    for prefix in ("six-", "cloudpickle-", "lameenc-", "pypdfium2-", "python_docx-"):
+    for prefix in ("six-", "cloudpickle-", "lameenc-", "pypdfium2-", "python_docx-", "truststore-", "certifi-"):
         if not any(name.startswith(prefix) for name in names):
             raise SystemExit(f"missing wheel {prefix}* in {names}")
     return wheels

@@ -103,6 +103,9 @@ def _convert_cli(files: list[str], out: str | None, interactive: bool) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from readout.sslutil import configure_ssl
+
+    configure_ssl()
     from readout.convert import parse_convert_invocation
 
     incoming = list(sys.argv[1:] if argv is None else argv)
