@@ -1,0 +1,17 @@
+.cache/
+dist/
+**/__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+readout.log
+koloread.log
+config.json.bak
+config.json.tmp
+models/
+samples/
+*.wav
+*.mp3
+*.zip
+*.part
+*.part-*

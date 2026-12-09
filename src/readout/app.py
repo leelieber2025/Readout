@@ -1,0 +1,723 @@
+"""Tray application. This module is the Windows entry point."""
+
+from __future__ import annotations
+
+import ctypes
+import datetime
+import gc
+import os
+import sys
+import threading
+from pathlib import Path
+
+from readout import __version__
+from readout.config import SPEED_PRESETS, Config, load_config, save_config
+from readout.engines.kokoro_voices import kokoro_voice_catalog
+from readout.engines.phonon import phonon_voice_catalog
+from readout.engines.providers import choose_providers, provider_label
+from readout.logutil import get_logger, log_path, logged_thread
+from readout.paths import model_root
+from readout.runtime import open_engine
+from readout.speaker import Speaker, render_to_wav
+from readout.winloop import (
+    WinLoop,
+    choose_folder,
+    choose_open_documents,
+    choose_save_wav_path,
+    copy_selection_to_clipboard,
+    read_clipboard,
+)
+from readout.folderdialog import choose_output_folder
+
+_mutex_handle = None
+
+
+def _message_box(text: str, title: str = "ReadOut") -> None:
+    if sys.platform != "win32":
+        return
+    from readout.winapi import bind, user32
+
+    bind()
+    user32.MessageBoxW(None, text, title, 0x00000040)
+
+
+def _already_running() -> bool:
+    global _mutex_handle
+    if sys.platform != "win32":
+        return False
+    from readout.winapi import bind, kernel32
+
+    bind()
+    ctypes.set_last_error(0)
+    handle = kernel32.CreateMutexW(None, False, "Local\\ReadOut.SingleInstance")
+    err = ctypes.get_last_error()
+    if err == 183:
+        if handle:
+            kernel32.CloseHandle(handle)
+        return True
+    _mutex_handle = handle
+    return False
+
+
+def _release_mutex() -> None:
+    global _mutex_handle
+    if sys.platform != "win32" or not _mutex_handle:
+        return
+    from readout.winapi import bind, kernel32
+
+    bind()
+    kernel32.CloseHandle(_mutex_handle)
+    _mutex_handle = None
+
+
+def _make_icons() -> dict[str, object]:
+    from PIL import Image, ImageDraw
+
+    def _base(color: tuple[int, int, int, int]) -> Image.Image:
+        img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        draw.rounded_rectangle((2, 2, 61, 61), radius=14, fill=color)
+        return img
+
+    idle = _base((28, 98, 214, 255))
+    ImageDraw.Draw(idle).polygon([(24, 16), (24, 48), (50, 32)], fill=(255, 255, 255, 255))
+
+    speaking = _base((22, 150, 74, 255))
+    ImageDraw.Draw(speaking).polygon([(24, 16), (24, 48), (50, 32)], fill=(255, 255, 255, 255))
+
+    paused = _base((214, 134, 18, 255))
+    pdraw = ImageDraw.Draw(paused)
+    pdraw.rounded_rectangle((19, 16, 28, 48), radius=3, fill=(255, 255, 255, 255))
+    pdraw.rounded_rectangle((36, 16, 45, 48), radius=3, fill=(255, 255, 255, 255))
+
+    return {"idle": idle, "speaking": speaking, "paused": paused}
+
+
+class App:
+    def __init__(self, home: Path) -> None:
+        self.home = home
+        self.config_path = home / "config.json"
+        self.exports_dir = home / "exports"
+        self.config = load_config(self.config_path)
+        self.speaker = Speaker(on_state_change=self._on_speaker_state)
+        self._engines: dict = {}
+        self._lock = threading.Lock()
+        self._exporting = threading.Lock()
+        self._model_lines = ["Phonon 31M: not checked", "Kokoro 82M fp32: not checked"]
+        self._model_cancel = threading.Event()
+        self._convert_cancel = threading.Event()
+        self._converting = False
+        self.status = {
+            "phonon": "Phonon 31M · loading on first use",
+            "kokoro": "Kokoro 82M fp32 · not loaded",
+        }
+        self._last_clipboard = ""
+        self._icon = None
+        self._icons: dict[str, object] = {}
+        self._win: WinLoop | None = None
+
+    def engine(self, name: str | None = None):
+        name = name or self.config.engine
+        with self._lock:
+            if name not in self._engines:
+                self._engines[name] = open_engine(
+                    self.home, name, self.config.kokoro_provider
+                )
+            return self._engines[name]
+
+    def _voice_catalog(self, engine_name: str | None = None):
+        name = engine_name or self.config.engine
+        if name == "phonon":
+            catalog = phonon_voice_catalog(model_root(self.home) / "phonon" / "voices.en.jsonl")
+            if catalog:
+                return catalog
+        elif name == "kokoro":
+            return kokoro_voice_catalog()
+        return self.engine(name).voices()
+
+    def _save(self) -> None:
+        save_config(self.config_path, self.config)
+
+    def _notify(self, message: str, *, always: bool = True) -> None:
+        get_logger().info(message)
+        if not always and not self.config.notify_on_read:
+            return
+        icon = self._icon
+        if icon is None:
+            return
+        try:
+            icon.notify(message, "ReadOut")
+        except Exception:
+            pass
+
+    def _on_speaker_state(self, state: str) -> None:
+        icon = self._icon
+        if icon is None:
+            return
+        try:
+            if state in self._icons:
+                icon.icon = self._icons[state]
+            titles = {
+                "idle": "ReadOut",
+                "speaking": "ReadOut · Speaking",
+                "paused": "ReadOut · Paused",
+            }
+            icon.title = titles.get(state, "ReadOut")
+        except Exception:
+            pass
+        try:
+            icon.update_menu()
+        except Exception:
+            get_logger().exception("tray menu refresh failed")
+
+    def read_clipboard_aloud(self) -> None:
+        if self.speaker.active:
+            self.speaker.stop()
+            self._notify("Stopped", always=False)
+            return
+        text = read_clipboard().strip()
+        if not text:
+            self._notify("Clipboard has no text")
+            return
+        self._speak(text)
+
+    def read_selection_aloud(self) -> None:
+        if self.speaker.active:
+            self.speaker.stop()
+        text = copy_selection_to_clipboard().strip()
+        if not text:
+            self._notify("No selected text copied")
+            return
+        if self._win is not None:
+            self._win.mark_clipboard_seen(text)
+        self._speak(text)
+
+    def toggle_pause(self) -> None:
+        state = self.speaker.toggle_pause()
+        if state == "paused":
+            self._notify("Paused", always=False)
+        elif state == "speaking":
+            self._notify("Resumed", always=False)
+        else:
+            self._notify("Nothing is playing", always=False)
+
+    def stop(self) -> None:
+        self.speaker.stop()
+        self._notify("Stopped", always=False)
+
+    def _speak(self, text: str) -> None:
+        engine_name = self.config.engine
+        voice = self.config.voice_for(engine_name)
+        try:
+            engine = self.engine(engine_name)
+        except Exception as exc:
+            self._notify(f"Could not load {engine_name}: {exc}")
+            return
+        self.status[engine_name] = engine.device_summary()
+        get_logger().info("device: %s", self.status[engine_name])
+        self._last_clipboard = text.strip()
+        self.speaker.start(
+            text,
+            engine,
+            voice,
+            self.config.speed,
+            clean_pdf=self.config.clean_pdf_text,
+        )
+        self._notify(f"Reading with {engine.label} · {voice}", always=False)
+
+    def export_clipboard_to_wav(self) -> None:
+        if not self._exporting.acquire(blocking=False):
+            self._notify("An audio export is already in progress")
+            return
+        try:
+            text = read_clipboard().strip()
+            if not text:
+                self._notify("Clipboard has no text to export")
+                return
+            stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            default_name = f"readout_{stamp}.wav"
+            destination = choose_save_wav_path(self.exports_dir, default_name)
+            if destination is None:
+                return
+            engine_name = self.config.engine
+            voice = self.config.voice_for(engine_name)
+            self._notify(f"Exporting WAV ({engine_name} · {voice})...")
+            engine = self.engine(engine_name)
+            seconds, _rms = render_to_wav(
+                engine,
+                text,
+                voice,
+                self.config.speed,
+                destination,
+                clean_pdf=self.config.clean_pdf_text,
+            )
+            self._notify(f"Saved {seconds:.1f}s audio to {destination.name}")
+        except Exception as exc:
+            get_logger().exception("WAV export failed")
+            self._notify(f"Export failed: {exc}")
+        finally:
+            self._exporting.release()
+
+    def on_clipboard(self, text: str) -> None:
+        if not self.config.auto_read_on_copy:
+            return
+        cleaned = text.strip()
+        if not cleaned or cleaned == self._last_clipboard:
+            return
+        if self.speaker.active:
+            self.speaker.stop()
+        self._speak(cleaned)
+
+    def set_engine(self, name: str) -> None:
+        if name == self.config.engine:
+            return
+        self.speaker.stop()
+        self.config.engine = name
+        self._save()
+        # Evict previously loaded engines to free RAM/VRAM.
+        with self._lock:
+            for key in list(self._engines.keys()):
+                if key != name:
+                    self._engines.pop(key, None)
+        gc.collect()
+        self._notify(f"Engine: {name}")
+
+    def set_voice(self, voice: str) -> None:
+        self.config.voices[self.config.engine] = voice
+        self._save()
+
+    def set_speed(self, speed: float) -> None:
+        self.config.speed = speed
+        self._save()
+
+    def toggle_auto(self) -> None:
+        self.config.auto_read_on_copy = not self.config.auto_read_on_copy
+        self._save()
+        state = "on" if self.config.auto_read_on_copy else "off"
+        self._notify(f"Auto-read on copy: {state}")
+
+    def toggle_clean_pdf(self) -> None:
+        self.config.clean_pdf_text = not self.config.clean_pdf_text
+        self._save()
+        state = "on" if self.config.clean_pdf_text else "off"
+        self._notify(f"PDF / text cleanup: {state}")
+
+    def toggle_notify(self) -> None:
+        self.config.notify_on_read = not self.config.notify_on_read
+        self._save()
+        state = "on" if self.config.notify_on_read else "off"
+        self._notify(f"Read notifications: {state}")
+
+    def _set_busy(self, title: str) -> None:
+        icon = self._icon
+        if icon is None:
+            return
+        try:
+            icon.title = title[:127]
+            icon.update_menu()
+        except Exception:
+            pass
+
+    def _refresh_model_status(self) -> None:
+        from readout.models import status_lines
+
+        self._model_lines = status_lines(self.home)
+        self._set_busy("ReadOut")
+
+    def _download_models(self, force: bool = False) -> None:
+        from readout.models import ensure_models
+
+        def progress(name: str, done: int, total: int) -> None:
+            pct = int(done * 100 / total) if total else 0
+            self._set_busy(f"ReadOut · {name} {pct}%")
+
+        try:
+            changed = ensure_models(self.home, progress, self._model_cancel, force=force)
+            if changed:
+                self._notify("Models are ready")
+        except Exception as exc:
+            get_logger().exception("model download failed")
+            self._notify(f"Model download failed: {exc}")
+        finally:
+            self._refresh_model_status()
+
+    def _import_models(self) -> None:
+        from readout.models import import_model_folder
+
+        folder = choose_folder("Choose a folder that contains model files")
+        if folder is None:
+            return
+        try:
+            copied = import_model_folder(folder, self.home)
+            self._notify("Imported " + ", ".join(copied))
+        except Exception as exc:
+            get_logger().exception("model import failed")
+            self._notify(f"Model import failed: {exc}")
+        finally:
+            self._refresh_model_status()
+
+    def _remember_output_dir(self, folder: Path) -> None:
+        self.config.convert_output_dir = str(folder)
+        save_config(self.config_path, self.config)
+
+    def _start_conversion(self, paths: list[Path], output_parent: Path) -> None:
+        if self._converting:
+            self._notify("A document conversion is already running")
+            return
+        self._converting = True
+        self._convert_cancel = threading.Event()
+        self._async(
+            "readout-convert",
+            lambda: self._convert_worker(list(paths), output_parent),
+        )
+
+    def convert_documents(self) -> None:
+        from readout.convert import default_output_parent
+
+        chosen = choose_open_documents()
+        if not chosen:
+            return
+        initial = default_output_parent(self.config.convert_output_dir, chosen)
+        folder = choose_output_folder("Choose where to save the MP3 files", initial)
+        if folder is None:
+            return
+        self._remember_output_dir(folder)
+        self._start_conversion(chosen, folder)
+
+    def _convert_worker(self, paths: list[Path], output_parent: Path) -> None:
+        from readout.convert import convert_document
+        from readout.documents import NoExtractableText
+        from readout.models import engine_ready
+
+        try:
+            name = self.config.engine
+            if not engine_ready(self.home, name):
+                self._notify(f"{name} is not downloaded yet")
+                return
+            engine = self.engine(name)
+            voice = self.config.voice_for(name)
+            for path in paths:
+                if self._convert_cancel.is_set():
+                    self._notify("Conversion cancelled")
+                    break
+
+                def progress(filename, index, total, title, path=path):
+                    self._set_busy(f"ReadOut · {path.name} {index}/{total}")
+
+                try:
+                    written = convert_document(
+                        path,
+                        engine,
+                        voice,
+                        self.config.speed,
+                        clean_pdf=self.config.clean_pdf_text,
+                        cancel=self._convert_cancel,
+                        progress=progress,
+                        output_parent=output_parent,
+                    )
+                    self._notify(f"{path.name}: {len(written)} MP3 file(s)")
+                except NoExtractableText as exc:
+                    self._notify(f"{path.name}: {exc}")
+                except Exception as exc:
+                    get_logger().exception("conversion failed for %s", path)
+                    self._notify(f"{path.name}: {exc}")
+        finally:
+            self._converting = False
+            self._on_speaker_state("speaking" if self.speaker.active else "idle")
+
+    def cancel_conversion(self) -> None:
+        self._convert_cancel.set()
+        self._notify("Cancelling conversion")
+
+    def _open_path(self, path: Path) -> None:
+        if sys.platform != "win32":
+            return
+        try:
+            if path.name in {"exports", "models"}:
+                path.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        except Exception as exc:
+            self._notify(f"Could not open {path.name}: {exc}")
+
+    def startup_enabled(self) -> bool:
+        from readout.startup import is_enabled
+
+        return is_enabled(self.home)
+
+    def toggle_startup(self) -> None:
+        from readout.startup import set_enabled
+
+        enabled = not self.startup_enabled()
+        try:
+            set_enabled(self.home, enabled)
+        except OSError as exc:
+            get_logger().exception("could not update the Windows Run key")
+            self._notify(f"Start with Windows failed: {exc}")
+            return
+        self._notify("Start with Windows: " + ("on" if enabled else "off"))
+        self._set_busy("ReadOut")
+
+    def _preload(self) -> None:
+        logger = get_logger()
+        try:
+            from readout.startup import reconcile_moved_install
+
+            reconcile_moved_install(self.home)
+        except OSError:
+            logger.exception("could not refresh the Windows Run key")
+        try:
+            self._download_models(force=False)
+        except Exception:
+            logger.exception("startup model download failed")
+        try:
+            import onnxruntime as ort
+
+            available = list(ort.get_available_providers())
+            chosen = choose_providers(available, self.config.kokoro_provider)
+            label = provider_label(chosen)
+            if label == "DirectML":
+                label += " (used after a warm-up; CPU if that synthesis fails)"
+            self.status["kokoro"] = (
+                f"Kokoro 82M fp32 · {label} · providers {', '.join(available)}"
+            )
+            logger.info(self.status["kokoro"])
+        except Exception as exc:
+            self.status["kokoro"] = f"Kokoro 82M · ONNX Runtime not loaded ({exc})"
+            logger.warning(self.status["kokoro"])
+        try:
+            engine = self.engine(self.config.engine)
+            self.status[self.config.engine] = engine.device_summary()
+            logger.info("startup device: %s", self.status[self.config.engine])
+        except Exception as exc:
+            self.status[self.config.engine] = f"{self.config.engine} failed to load: {exc}"
+            logger.exception("engine preload failed")
+
+    def _async(self, name: str, fn) -> None:
+        logged_thread(fn, name=name).start()
+
+    def _menu_action(self, what: str, fn) -> None:
+        get_logger().info("tray click: %s (active=%s paused=%s)", what, self.speaker.active, self.speaker.paused)
+        # Clicking the icon or the default item while reading toggles pause
+        # instead of stopping, so a paused read can always be resumed.
+        if what == "read" and self.speaker.active:
+            fn = self.toggle_pause
+        self._async("readout-menu-" + what.replace("/", "-"), fn)
+
+    def _menu(self):
+        import pystray
+
+        def item(text, callback, **kwargs):
+            return pystray.MenuItem(text, callback, **kwargs)
+
+        def choose(callback, value):
+            def activate(icon, _item):
+                callback(value)
+            return activate
+
+        def is_value(current, value):
+            return lambda _item: current() == value
+
+        def engine_menu():
+            for name, label in (
+                ("phonon", "Phonon 31M (default quality)"),
+                ("kokoro", "Kokoro 82M fp32"),
+            ):
+                yield item(
+                    label,
+                    choose(self.set_engine, name),
+                    checked=is_value(lambda: self.config.engine, name),
+                    radio=True,
+                )
+
+        def voice_menu():
+            try:
+                voices = self._voice_catalog()
+            except Exception as exc:
+                yield item(f"Voices unavailable: {exc}", None, enabled=False)
+                return
+            group = None
+            for voice in voices:
+                if voice.group != group:
+                    if group is not None:
+                        yield pystray.Menu.SEPARATOR
+                    yield item(voice.group, None, enabled=False)
+                    group = voice.group
+                yield item(
+                    voice.label,
+                    choose(self.set_voice, voice.id),
+                    checked=is_value(lambda: self.config.voice_for(self.config.engine), voice.id),
+                    radio=True,
+                )
+
+        def speed_menu():
+            for speed in SPEED_PRESETS:
+                label = f"{speed:.2g}×" if speed != 1.0 else "1× (normal)"
+                yield item(
+                    label,
+                    choose(self.set_speed, speed),
+                    checked=is_value(lambda: self.config.speed, speed),
+                    radio=True,
+                )
+
+        def device_menu():
+            yield item(self.status.get("phonon", "Phonon"), None, enabled=False)
+            yield item(self.status.get("kokoro", "Kokoro"), None, enabled=False)
+            yield item(
+                f"Kokoro preference: {self.config.kokoro_provider}",
+                None,
+                enabled=False,
+            )
+            for name, label in (
+                ("auto", "Kokoro device: auto"),
+                ("directml", "Kokoro device: DirectML"),
+                ("cpu", "Kokoro device: CPU"),
+            ):
+                yield item(
+                    label,
+                    choose(self._set_provider, name),
+                    checked=is_value(lambda: self.config.kokoro_provider, name),
+                    radio=True,
+                )
+
+        def tools_menu():
+            yield item(
+                "Open exports folder",
+                lambda icon, _item: self._open_path(self.exports_dir),
+            )
+            yield item(
+                "Open config.json",
+                lambda icon, _item: self._open_path(self.config_path),
+            )
+            yield item(
+                "Open log file",
+                lambda icon, _item: self._open_path(log_path() or (self.home / "readout.log")),
+            )
+
+        yield item(
+            "Read clipboard",
+            lambda icon, _item: self._menu_action("read", self.read_clipboard_aloud),
+            default=True,
+        )
+        yield item(
+            lambda _item: "Resume" if self.speaker.paused else "Pause",
+            lambda icon, _item: self._menu_action("pause/resume", self.toggle_pause),
+        )
+        yield item(
+            "Stop",
+            lambda icon, _item: self._menu_action("stop", self.stop),
+        )
+        yield item(
+            "Export clipboard to WAV...",
+            lambda icon, _item: self._async("readout-menu-export", self.export_clipboard_to_wav),
+        )
+        yield item(
+            "Convert document to MP3...",
+            lambda icon, _item: self._menu_action("convert", self.convert_documents),
+        )
+        yield item(
+            "Cancel conversion",
+            lambda icon, _item: self.cancel_conversion(),
+            visible=lambda _item: self._converting,
+        )
+        yield pystray.Menu.SEPARATOR
+        yield item("Engine", pystray.Menu(engine_menu))
+        yield item("Voice", pystray.Menu(voice_menu))
+        yield item("Speed", pystray.Menu(speed_menu))
+        yield item(
+            "Auto-read on copy",
+            lambda icon, _item: self.toggle_auto(),
+            checked=lambda _item: self.config.auto_read_on_copy,
+        )
+        yield item(
+            "PDF / text cleanup",
+            lambda icon, _item: self.toggle_clean_pdf(),
+            checked=lambda _item: self.config.clean_pdf_text,
+        )
+        yield item(
+            "Notifications on read",
+            lambda icon, _item: self.toggle_notify(),
+            checked=lambda _item: self.config.notify_on_read,
+        )
+        yield item(
+            "Start with Windows",
+            lambda icon, _item: self._async("readout-startup", self.toggle_startup),
+            checked=lambda _item: self.startup_enabled(),
+        )
+        def models_menu():
+            for line in self._model_lines:
+                yield item(line, None, enabled=False)
+            yield item(
+                "Re-download / repair",
+                lambda icon, _item: self._async("readout-models", lambda: self._download_models(True)),
+            )
+            yield item(
+                "Import model files from folder...",
+                lambda icon, _item: self._async("readout-import", self._import_models),
+            )
+            yield item(
+                "Open models folder",
+                lambda icon, _item: self._open_path(self.home / "models"),
+            )
+
+        yield item("Models", pystray.Menu(models_menu))
+        yield item("Device", pystray.Menu(device_menu))
+        yield item("Files & logs", pystray.Menu(tools_menu))
+        yield item(
+            f"Hotkeys: {self.config.hotkey_read} read · {self.config.hotkey_selection} select · "
+            f"{self.config.hotkey_pause} pause · {self.config.hotkey_stop} stop",
+            None,
+            enabled=False,
+        )
+        yield pystray.Menu.SEPARATOR
+        yield item("Quit", lambda icon, _item: self.quit(icon))
+
+    def _set_provider(self, name: str) -> None:
+        self.config.kokoro_provider = name
+        self._save()
+        with self._lock:
+            self._engines.pop("kokoro", None)
+        gc.collect()
+        self._notify(f"Kokoro device preference: {name}. Applies on the next Kokoro load.")
+
+    def quit(self, icon) -> None:
+        self.speaker.stop()
+        if self._win is not None:
+            self._win.close()
+        icon.stop()
+        _release_mutex()
+
+    def run(self) -> int:
+        import pystray
+
+        logger = get_logger()
+        logger.info("ReadOut %s home=%s", __version__, self.home)
+        self._icons = _make_icons()
+        self._win = WinLoop(
+            self.config.hotkey_read,
+            self.config.hotkey_stop,
+            on_read=self.read_clipboard_aloud,
+            on_stop=self.stop,
+            on_clipboard=self.on_clipboard,
+            selection_hotkey=self.config.hotkey_selection,
+            pause_hotkey=self.config.hotkey_pause,
+            on_selection=self.read_selection_aloud,
+            on_pause=self.toggle_pause,
+        )
+        self._win.start()
+        logged_thread(self._preload, name="readout-preload").start()
+        icon = pystray.Icon(
+            "ReadOut",
+            self._icons["idle"],
+            "ReadOut",
+            menu=pystray.Menu(self._menu),
+        )
+        self._icon = icon
+        icon.run()
+        return 0
+
+
+def run_gui(home: Path) -> int:
+    if _already_running():
+        _message_box("ReadOut is already running. Look for the tray icon.")
+        return 0
+    return App(home).run()

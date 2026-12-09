@@ -1,0 +1,179 @@
+"""Phonon 31M through the bundled ptts runtime.
+
+The published Windows/Linux wheels of ptts 0.8.1 expose only the CPU device.
+Quantized weights (q8) are what the model card ships, and this build runs them
+on CPU. Generation yields PCM while the rest of the utterance is still running.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Iterator
+
+import numpy as np
+
+from readout.engines.base import AudioChunk, VoiceInfo
+from readout.logutil import get_logger
+
+# ptts 0.8.1 names the GGUF format q8_0. The file on disk is model.q8.gguf.
+QUANT = "q8_0"
+
+
+def speed_to_duration_delta(speed: float) -> float:
+    """Map a speaking-rate multiplier onto Phonon's duration_delta.
+
+    1.0 is the model's own pace. Higher speed shortens the utterance (negative
+    delta). The runtime asks for small deltas; values are clamped to ±0.5.
+    """
+    delta = 1.0 - float(speed)
+    if delta > 0.5:
+        return 0.5
+    if delta < -0.5:
+        return -0.5
+    return delta
+
+
+def phonon_voice_catalog(catalog_path: Path) -> list[VoiceInfo]:
+    """Parse ``voices.en.jsonl`` without loading the Phonon model weights."""
+    if not catalog_path.is_file():
+        return []
+    meta = [
+        json.loads(line)
+        for line in catalog_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    order = {"en-us": 0, "en-gb": 1}
+    group_names = {
+        ("en-us", "female"): "English (US) · female",
+        ("en-us", "male"): "English (US) · male",
+        ("en-gb", "female"): "English (UK) · female",
+        ("en-gb", "male"): "English (UK) · male",
+    }
+    rows = []
+    for row in meta:
+        locale = str(row.get("locale") or "")
+        gender = row.get("gender") or ""
+        if locale == "characters" or not gender:
+            group = "Characters"
+            sort = (2, 0, str(row.get("name")))
+        else:
+            group = group_names.get((locale, gender), "English")
+            sort = (order.get(locale, 9), 0 if gender == "female" else 1, str(row["name"]))
+        label = str(row["name"])
+        if gender:
+            label = f"{label} · {gender}"
+        rows.append(
+            (
+                sort,
+                VoiceInfo(
+                    id=str(row["name"]),
+                    label=label,
+                    group=group,
+                    locale=locale,
+                ),
+            )
+        )
+    rows.sort(key=lambda item: item[0])
+    return [voice for _sort, voice in rows]
+
+
+class PhononEngine:
+    id = "phonon"
+    label = "Phonon 31M"
+
+    def __init__(self, model_dir: Path, catalog_path: Path | None = None) -> None:
+        self.model_dir = Path(model_dir)
+        self.catalog_path = Path(catalog_path) if catalog_path else self.model_dir / "voices.en.jsonl"
+        self._tts = None
+        self._meta: list[dict] = []
+        self._device = "not loaded"
+        self._quant = QUANT
+        self._runtime = ""
+
+    def _ensure(self):
+        if self._tts is not None:
+            return self._tts
+        import ptts
+
+        logger = get_logger()
+        weights = self.model_dir / "model.q8.gguf"
+        if not weights.is_file():
+            raise FileNotFoundError(f"Phonon weights missing: {weights}")
+        devices = list(ptts.available_devices())
+        logger.info(
+            "Phonon runtime ptts %s devices=%s quants_include_q8=%s build=%s",
+            ptts.__version__,
+            devices,
+            QUANT in list(ptts.available_quants()),
+            ptts.build_info(),
+        )
+        kwargs = {
+            "quant": QUANT,
+            "lang": "en",
+            "rewrites": "all",
+            "device": "cpu",
+        }
+        if self.catalog_path.is_file():
+            kwargs["voice_catalog"] = str(self.catalog_path)
+        self._tts = ptts.TTS(str(self.model_dir), **kwargs)
+        if self.catalog_path.is_file():
+            self._tts.add_voice_catalog(str(self.catalog_path))
+            self._meta = [
+                json.loads(line)
+                for line in self.catalog_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+        self._device = str(self._tts.device)
+        self._quant = str(self._tts.quant)
+        self._runtime = ptts.__version__
+        logger.info(
+            "Phonon ready device=%s quant=%s sample_rate=%s voices=%s",
+            self._device,
+            self._quant,
+            self._tts.sample_rate,
+            len(self._tts.voices),
+        )
+        return self._tts
+
+    def device_summary(self) -> str:
+        try:
+            self._ensure()
+        except Exception as exc:  # pragma: no cover - shown in the tray
+            return f"Phonon 31M q8 · unavailable ({exc})"
+        gpu = "CPU only in this ptts build" if self._device == "cpu" else self._device
+        return f"Phonon 31M · {self._quant} · {gpu} · ptts {self._runtime}"
+
+    def voices(self) -> list[VoiceInfo]:
+        catalog = phonon_voice_catalog(self.catalog_path)
+        if catalog:
+            return catalog
+        self._ensure()
+        return [
+            VoiceInfo(id=name, label=name, group="English")
+            for name in self._tts.voices
+        ]
+
+    def synthesize(self, text: str, voice: str, speed: float, stop) -> Iterator[AudioChunk]:
+        from readout.runtime import synth_lock
+
+        with synth_lock:
+            yield from self._synthesize(text, voice, speed, stop)
+
+    def _synthesize(self, text: str, voice: str, speed: float, stop) -> Iterator[AudioChunk]:
+        tts = self._ensure()
+        delta = speed_to_duration_delta(speed)
+        tts.set_conditions({"duration_delta": f"{delta:.3f}"})
+        get_logger().info("Phonon speak voice=%s speed=%.2f delta=%.3f", voice, speed, delta)
+        stream = tts.stream(text, voice=voice or None)
+        try:
+            rate = int(stream.sample_rate)
+            for chunk in stream:
+                if stop.is_set():
+                    break
+                samples = np.asarray(chunk, dtype=np.float32).reshape(-1)
+                if samples.size == 0:
+                    continue
+                yield AudioChunk(samples=samples, sample_rate=rate)
+        finally:
+            stream.close()
