@@ -37,7 +37,9 @@ def model_root(home: Path) -> Path:
     ).is_file():
         return bundled
     cached = home / ".cache" / "models"
-    if cached.is_dir():
+    if (cached / "phonon" / "model.q8.gguf").is_file() or (
+        cached / "kokoro" / "kokoro-v1.0.onnx"
+    ).is_file():
         return cached
     return bundled
 

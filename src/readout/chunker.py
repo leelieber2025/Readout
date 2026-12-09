@@ -52,10 +52,26 @@ _LIGATURES = str.maketrans(
     }
 )
 _PDF_HYPHEN_BREAK = re.compile(r"([A-Za-z]{2,})-[ \t]*\n[ \t]*([a-z]{2,})")
-_URL = re.compile(r"(?:https?://|www\.)\S+?(?=[.!?;:,)\]]*(?:\s|$))", re.IGNORECASE)
+_URL = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+_URL_TRAILING = ".!?;:,)]"
 _CITATION = re.compile(r"\s*\[\s*\d+(?:\s*[-–,]\s*\d+)*\s*\]")
 _LIST_ITEM = re.compile(r"^(?:[-*•◦▪‣]|\d+[.)]|[A-Za-z][.)])\s+")
 _STANDALONE_PAGE_NUM = re.compile(r"^\d{1,4}$")
+_CLOSERS = "\"'”’)]"
+
+
+def _strip_url(match: re.Match[str]) -> str:
+    token = match.group(0)
+    stripped = token.rstrip(_URL_TRAILING)
+    return token[len(stripped) :]
+
+
+def _strip_citation(match: re.Match[str]) -> str:
+    end = match.end()
+    text = match.string
+    if end < len(text) and text[end].isalnum():
+        return " "
+    return ""
 
 
 def clean_text_for_speech(text: str, *, clean_pdf: bool = True) -> str:
@@ -69,6 +85,11 @@ def clean_text_for_speech(text: str, *, clean_pdf: bool = True) -> str:
     # Rejoin words split across PDF line endings (e.g. "compu-\nter" -> "computer").
     cleaned = _PDF_HYPHEN_BREAK.sub(r"\1\2", cleaned)
 
+    raw_lines = cleaned.split("\n")
+    has_prose_lines = len(raw_lines) > 1 and any(
+        line.strip() and not _STANDALONE_PAGE_NUM.match(line.strip()) for line in raw_lines
+    )
+
     paragraphs: list[str] = []
     current_lines: list[str] = []
 
@@ -76,19 +97,19 @@ def clean_text_for_speech(text: str, *, clean_pdf: bool = True) -> str:
         if not current_lines:
             return
         paragraph = " ".join(current_lines)
-        paragraph = _URL.sub("", paragraph)
-        paragraph = _CITATION.sub("", paragraph)
+        paragraph = _URL.sub(_strip_url, paragraph)
+        paragraph = _CITATION.sub(_strip_citation, paragraph)
         paragraph = _SPACE.sub(" ", paragraph).strip()
         if paragraph:
             paragraphs.append(paragraph)
         current_lines.clear()
 
-    for raw_line in cleaned.split("\n"):
+    for raw_line in raw_lines:
         line = raw_line.strip()
         if not line:
             _flush()
             continue
-        if _STANDALONE_PAGE_NUM.match(line):
+        if has_prose_lines and _STANDALONE_PAGE_NUM.match(line):
             continue
         if _LIST_ITEM.match(line):
             _flush()
@@ -109,35 +130,55 @@ def _word_before(text: str, index: int) -> str:
     return text[start:end].lower()
 
 
-def _is_sentence_end(text: str, index: int) -> bool:
+def _sentence_end_after(text: str, index: int) -> int | None:
+    """Return inclusive end index of the sentence if ``index`` closes it, else None."""
     mark = text[index]
     if mark not in ".!?":
-        return False
+        return None
     previous = text[index - 1] if index else ""
     nxt = text[index + 1] if index + 1 < len(text) else ""
     if mark == "." and previous.isdigit() and nxt.isdigit():
-        return False
+        return None
+    if mark == "." and nxt == ".":
+        # Wait for the final dot of an ellipsis.
+        return None
     if mark == ".":
         word = _word_before(text, index)
-        if word in _ABBREVIATIONS or len(word) <= 1:
-            return False
-    rest = text[index + 1 :]
-    if rest == "":
-        return True
-    if not rest[0].isspace():
-        return False
-    return True
+        if word in _ABBREVIATIONS:
+            return None
+        # Single-letter initialism like "U.S." or "J. Smith", not empty (after ')'/'"'/'...') or digits.
+        if len(word) == 1 and word.isalpha():
+            before_letter = text[index - 2] if index >= 2 else ""
+            if before_letter == "." or (index >= 1 and text[index - 1].isupper() and word != "i"):
+                return None
+    end = index
+    length = len(text)
+    while end + 1 < length and text[end + 1] in _CLOSERS:
+        end += 1
+    if end + 1 >= length or text[end + 1].isspace():
+        return end
+    return None
+
+
+def _is_sentence_end(text: str, index: int) -> bool:
+    return _sentence_end_after(text, index) is not None
 
 
 def _split_sentences(text: str) -> list[str]:
     pieces: list[str] = []
     start = 0
-    for index, _char in enumerate(text):
-        if _is_sentence_end(text, index):
-            piece = text[start : index + 1].strip()
+    index = 0
+    length = len(text)
+    while index < length:
+        end = _sentence_end_after(text, index)
+        if end is not None:
+            piece = text[start : end + 1].strip()
             if piece:
                 pieces.append(piece)
-            start = index + 1
+            start = end + 1
+            index = start
+            continue
+        index += 1
     tail = text[start:].strip()
     if tail:
         pieces.append(tail)
@@ -145,6 +186,7 @@ def _split_sentences(text: str) -> list[str]:
 
 
 def _wrap(text: str, max_chars: int) -> list[str]:
+    max_chars = max(1, int(max_chars))
     text = text.strip()
     if len(text) <= max_chars:
         return [text] if text else []

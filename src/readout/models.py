@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import tempfile
 import threading
 from pathlib import Path
 
@@ -77,11 +78,20 @@ def engine_ready(home: Path, engine: str) -> bool:
 
 
 def status_lines(home: Path) -> list[str]:
+    root = models_dir(home)
     lines = []
     for engine, label in (("phonon", "Phonon 31M"), ("kokoro", "Kokoro 82M fp32")):
         pins = _pins(engine)
         ready = sum(1 for item in pins if file_ok(home, item))
-        state = "ready" if engine_ready(home, engine) else f"{ready}/{len(pins)} files"
+        if engine == "phonon":
+            ok = ready == len(pins) and catalog_ok(home) and (root / "phonon" / "model.q8.gguf").is_file()
+        else:
+            ok = (
+                ready == len(pins)
+                and (root / "kokoro" / "kokoro-v1.0.onnx").is_file()
+                and (root / "kokoro" / "voices-en.npz").is_file()
+            )
+        state = "ready" if ok else f"{ready}/{len(pins)} files"
         lines.append(f"{label}: {state}")
     return lines
 
@@ -151,12 +161,41 @@ def refresh_english_voice_catalog(home: Path) -> str | None:
 
 def _write_kokoro_english_voices(home: Path) -> None:
     blob = models_dir(home) / "kokoro" / "voices-v1.0.bin"
-    packed = np.load(blob)
-    english = sorted(name for name in packed.files if name.startswith(ENGLISH_KOKORO_PREFIXES))
-    if "af_heart" not in english:
-        raise DownloadError("af_heart is missing from voices-v1.0.bin")
+    with np.load(blob) as packed:
+        english = sorted(name for name in packed.files if name.startswith(ENGLISH_KOKORO_PREFIXES))
+        if "af_heart" not in english:
+            raise DownloadError("af_heart is missing from voices-v1.0.bin")
+        arrays = {name: packed[name] for name in english}
     target = models_dir(home) / "kokoro" / "voices-en.npz"
-    np.savez(target, **{name: packed[name] for name in english})
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw_tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    tmp = Path(raw_tmp)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            np.savez(handle, **arrays)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_copy(src: Path, dest: Path) -> None:
+    if dest.exists() and src.resolve() == dest.resolve():
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw_tmp = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
+    tmp = Path(raw_tmp)
+    try:
+        with src.open("rb") as reader, os.fdopen(fd, "wb") as writer:
+            shutil.copyfileobj(reader, writer, length=1024 * 1024)
+            writer.flush()
+            os.fsync(writer.fileno())
+        os.replace(tmp, dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _format_failures(failures: list[tuple[str, BaseException]]) -> str:
@@ -200,18 +239,19 @@ def ensure_models(
                 break
             logger.exception("model download failed: %s", item.relpath)
             failures.append((item.relpath, exc))
+    if cancelled:
+        raise DownloadError("model download cancelled")
     catalog_error = refresh_english_voice_catalog(home)
     if catalog_error:
         failures.append((VOICE_CATALOG_RELPATH, DownloadError(catalog_error)))
     bin_pin = next((item for item in FILES if item.relpath.endswith("voices-v1.0.bin")), None)
-    if bin_pin is not None and file_ok(home, bin_pin):
+    voices_npz = models_dir(home) / "kokoro" / "voices-en.npz"
+    if bin_pin is not None and file_ok(home, bin_pin) and (force or downloaded or not voices_npz.is_file()):
         try:
             _write_kokoro_english_voices(home)
         except Exception as exc:
             logger.exception("could not build Kokoro English voices")
             failures.append((bin_pin.relpath, exc))
-    if cancelled:
-        raise DownloadError("model download cancelled")
     if failures:
         message = _format_failures(failures)
         logger.error(message)
@@ -222,42 +262,56 @@ def ensure_models(
 
 def import_model_folder(source: Path, home: Path) -> list[str]:
     """Copy pinned filenames found under ``source`` and verify their hashes."""
-    found: dict[str, Path] = {}
+    found: dict[str, list[Path]] = {}
     if source.is_file():
-        found[source.name] = source
+        found[source.name] = [source]
     else:
         for path in source.rglob("*"):
             if path.is_file():
-                found.setdefault(path.name, path)
+                found.setdefault(path.name, []).append(path)
     copied: list[str] = []
     for item in download_order():
-        candidate = found.get(Path(item.relpath).name)
-        if candidate is None:
+        name = Path(item.relpath).name
+        candidates = found.get(name, [])
+        if not candidates:
             continue
-        digest = sha256_file(candidate)
-        if digest != item.sha256:
-            raise DownloadError(
-                f"{candidate.name} hash {digest} does not match the pinned {item.relpath}"
-            )
+        preferred = source / item.relpath
+        ordered = [preferred] + [c for c in candidates if c != preferred] if preferred.is_file() else candidates
+        matched: Path | None = None
+        last_digest = ""
+        for candidate in ordered:
+            digest = sha256_file(candidate)
+            last_digest = digest
+            if digest == item.sha256:
+                matched = candidate
+                break
+        if matched is None:
+            if len(candidates) == 1 and source.is_file():
+                raise DownloadError(
+                    f"{candidates[0].name} hash {last_digest} does not match the pinned {item.relpath}"
+                )
+            if name != "config.json":
+                raise DownloadError(
+                    f"{candidates[0].name} hash {last_digest} does not match the pinned {item.relpath}"
+                )
+            continue
         dest = models_dir(home) / item.relpath
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(candidate, dest)
+        _atomic_copy(matched, dest)
         copied.append(item.relpath)
-    catalog = found.get("voices.en.jsonl")
-    if catalog is not None and catalog.stat().st_size == VOICE_CATALOG_SIZE:
+    for catalog in found.get("voices.en.jsonl", []):
         digest = sha256_file(catalog)
-        if digest == VOICE_CATALOG_SHA256:
-            dest = catalog_path(home)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(catalog, dest)
+        if catalog.stat().st_size == VOICE_CATALOG_SIZE and digest == VOICE_CATALOG_SHA256:
+            _atomic_copy(catalog, catalog_path(home))
             copied.append(VOICE_CATALOG_RELPATH)
-        else:
-            raise DownloadError(
-                f"voices.en.jsonl hash {digest} does not match the English catalog"
-            )
+            break
+    else:
+        if found.get("voices.en.jsonl") and not copied:
+            raise DownloadError("voices.en.jsonl hash does not match the English catalog")
     if not copied:
         raise DownloadError(f"no known model files in {source}")
-    refresh_english_voice_catalog(home)
+    catalog_err = refresh_english_voice_catalog(home)
+    if catalog_err and not catalog_ok(home):
+        get_logger().warning("voice catalog refresh during import: %s", catalog_err)
     bin_pin = next((item for item in FILES if item.relpath.endswith("voices-v1.0.bin")), None)
     if bin_pin is not None and file_ok(home, bin_pin):
         _write_kokoro_english_voices(home)

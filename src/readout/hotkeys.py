@@ -38,11 +38,11 @@ def parse_hotkey(spec: str) -> tuple[int, int]:
         key = part
     if key is None:
         raise ValueError(f"hotkey has no key: {spec!r}")
-    if len(key) == 1 and key.isalnum():
+    if len(key) == 1 and key.isascii() and key.isalnum():
         vk = ord(key.upper())
     elif key == "space":
         vk = 0x20
-    elif key.startswith("f") and key[1:].isdigit():
+    elif key.startswith("f") and key[1:].isascii() and key[1:].isdigit():
         number = int(key[1:])
         if not 1 <= number <= 24:
             raise ValueError(f"function key out of range: {spec!r}")

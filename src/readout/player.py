@@ -174,11 +174,17 @@ class WaveOutPlayer:
     def _reset_locked(self) -> None:
         if self._hwo is not None and self._winmm is not None:
             self._winmm.waveOutReset(self._hwo)
+            deadline = time.monotonic() + 1.0
             self._reap()
+            while self._inflight and time.monotonic() < deadline:
+                time.sleep(0.01)
+                self._reap()
 
     def _close_device(self) -> None:
         if self._hwo is not None and self._winmm is not None:
-            self._winmm.waveOutClose(self._hwo)
+            code = self._winmm.waveOutClose(self._hwo)
+            if code != 0:
+                get_logger().warning("waveOutClose returned %s (inflight=%s)", code, len(self._inflight))
         self._hwo = None
         self._rate = None
 
@@ -207,16 +213,27 @@ class WaveOutPlayer:
     def close(self) -> None:
         with self._lock:
             if not self._stopped:
+                last_count = len(self._inflight)
+                stalled_seconds = 0.0
                 while self._inflight and self._hwo is not None and not self._stopped:
                     self._reap()
-                    if self._inflight and not self._stopped:
-                        self._lock.release()
-                        try:
-                            time.sleep(0.02)
-                        finally:
-                            self._lock.acquire()
-                    else:
+                    if not self._inflight or self._stopped:
                         break
+                    if len(self._inflight) != last_count:
+                        last_count = len(self._inflight)
+                        stalled_seconds = 0.0
+                    elif not self._paused:
+                        stalled_seconds += 0.02
+                        if stalled_seconds >= 30.0:
+                            get_logger().warning(
+                                "waveOut drain stalled for 30s (device disconnected?); resetting"
+                            )
+                            break
+                    self._lock.release()
+                    try:
+                        time.sleep(0.02)
+                    finally:
+                        self._lock.acquire()
             self._reset_locked()
             self._close_device()
 

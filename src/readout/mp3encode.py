@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
+from typing import Iterable
 
 import numpy as np
 
@@ -29,7 +32,10 @@ def id3v2_tag(title: str, album: str, track: int, total: int) -> bytes:
 
 def _pcm16(samples: np.ndarray, sample_rate: int, target_rate: int = 24000) -> bytes:
     audio = np.asarray(samples, dtype=np.float32).reshape(-1)
-    if sample_rate != target_rate and audio.size:
+    if not audio.size:
+        return b""
+    audio = np.nan_to_num(audio, nan=0.0, posinf=1.0, neginf=-1.0)
+    if sample_rate != target_rate:
         duration = audio.size / float(sample_rate)
         target_length = max(1, int(round(duration * target_rate)))
         source_x = np.linspace(0.0, 1.0, num=audio.size, endpoint=False)
@@ -37,6 +43,35 @@ def _pcm16(samples: np.ndarray, sample_rate: int, target_rate: int = 24000) -> b
         audio = np.interp(target_x, source_x, audio).astype(np.float32)
     audio = np.clip(audio, -1.0, 1.0)
     return (audio * 32767.0).astype(np.int16).tobytes()
+
+
+def _make_encoder(bitrate: int):
+    import lameenc
+
+    encoder = lameenc.Encoder()
+    encoder.set_bit_rate(bitrate)
+    encoder.set_in_sample_rate(24000)
+    encoder.set_channels(1)
+    encoder.set_quality(2)
+    return encoder
+
+
+def _atomic_write_mp3(path: Path, header: bytes, chunks: Iterable[bytes]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw_tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(raw_tmp)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(header)
+            for block in chunks:
+                if block:
+                    handle.write(block)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def write_mp3(
@@ -50,14 +85,51 @@ def write_mp3(
     total: int,
     bitrate: int = 64,
 ) -> None:
-    import lameenc
-
     pcm = _pcm16(samples, sample_rate)
-    encoder = lameenc.Encoder()
-    encoder.set_bit_rate(bitrate)
-    encoder.set_in_sample_rate(24000)
-    encoder.set_channels(1)
-    encoder.set_quality(2)
-    payload = encoder.encode(pcm) + encoder.flush()
+    encoder = _make_encoder(bitrate)
+    header = id3v2_tag(title, album, track, total)
+    _atomic_write_mp3(path, header, (encoder.encode(pcm), encoder.flush()))
+
+
+def write_mp3_stream(
+    path: Path,
+    chunks: Iterable[tuple[np.ndarray, int]],
+    *,
+    title: str,
+    album: str,
+    track: int,
+    total: int,
+    bitrate: int = 64,
+) -> bool:
+    """Stream float32 audio chunks to an MP3 file without buffering a whole chapter."""
+    encoder = _make_encoder(bitrate)
+    header = id3v2_tag(title, album, track, total)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(id3v2_tag(title, album, track, total) + payload)
+    fd, raw_tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(raw_tmp)
+    wrote_audio = False
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(header)
+            for samples, sample_rate in chunks:
+                pcm = _pcm16(samples, sample_rate)
+                if not pcm:
+                    continue
+                wrote_audio = True
+                encoded = encoder.encode(pcm)
+                if encoded:
+                    handle.write(encoded)
+            if wrote_audio:
+                tail = encoder.flush()
+                if tail:
+                    handle.write(tail)
+                handle.flush()
+                os.fsync(handle.fileno())
+        if not wrote_audio:
+            tmp.unlink(missing_ok=True)
+            return False
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise

@@ -24,11 +24,15 @@ def _emergency_log(text: str) -> None:
 
 
 def _crash(text: str) -> None:
+    wrote = False
     try:
         from readout.logutil import append_log_text
 
-        append_log_text(text)
+        env_home = os.environ.get("READOUT_HOME") or os.environ.get("KOLOREAD_HOME")
+        wrote = bool(append_log_text(text, home=Path(env_home) if env_home else None))
     except Exception:
+        wrote = False
+    if not wrote:
         _emergency_log(text)
     logging.shutdown()
 

@@ -12,19 +12,38 @@ from readout.chapters import Chapter
 from readout.chunker import split_for_speech
 from readout.documents import NoExtractableText, chapters_from_path
 from readout.logutil import get_logger
-from readout.mp3encode import write_mp3
+from readout.mp3encode import write_mp3, write_mp3_stream
+
 _UNSAFE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_WINDOWS_RESERVED = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+class _ConversionCancelled(Exception):
+    """Internal signal to abort streaming a chapter MP3 cleanly on cancel."""
 
 
 def safe_title(title: str) -> str:
-    cleaned = _UNSAFE.sub(" ", title).strip().rstrip(".")
-    cleaned = re.sub(r"\s+", " ", cleaned)
-    return (cleaned or "Chapter")[:80]
+    cleaned = _UNSAFE.sub(" ", title)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = cleaned[:80].strip().rstrip(".")
+    if not cleaned:
+        return "Chapter"
+    if cleaned.upper() in _WINDOWS_RESERVED:
+        return f"_{cleaned}"
+    return cleaned
 
 
 def output_dir_for(source: Path, parent: Path | None = None) -> Path:
     base = Path(parent) if parent is not None else source.parent
-    return base / f"{source.stem} (audio)"
+    stem = safe_title(source.stem)
+    return base / f"{stem} (audio)"
 
 
 def default_output_parent(saved: str | None, sources: list[Path]) -> Path:
@@ -52,15 +71,20 @@ def parse_convert_invocation(argv: list[str]) -> tuple[list[str], str | None, bo
         while index < len(argv):
             item = argv[index]
             if item == "--out":
-                if index + 1 >= len(argv):
+                if index + 1 >= len(argv) or not argv[index + 1].strip():
                     raise ValueError("convert --out needs a folder")
                 out = argv[index + 1]
                 index += 2
                 continue
             if item.startswith("--out="):
-                out = item.split("=", 1)[1]
+                value = item.split("=", 1)[1].strip()
+                if not value:
+                    raise ValueError("convert --out needs a folder")
+                out = value
                 index += 1
                 continue
+            if item.startswith("-"):
+                raise ValueError(f"unknown convert option: {item}")
             files.append(item)
             index += 1
         return files, out, False
@@ -69,8 +93,9 @@ def parse_convert_invocation(argv: list[str]) -> tuple[list[str], str | None, bo
     return None
 
 
-def chapter_path(folder: Path, index: int, title: str) -> Path:
-    return folder / f"{index:02d} - {safe_title(title)}.mp3"
+def chapter_path(folder: Path, index: int, title: str, total: int = 0) -> Path:
+    width = max(2, len(str(max(index, total))))
+    return folder / f"{index:0{width}d} - {safe_title(title)}.mp3"
 
 
 def convert_document(
@@ -100,34 +125,50 @@ def convert_document(
             break
         if progress:
             progress(path.name, index, total, chapter.title)
-        samples, rate = _speak_chapter(engine, chapter, voice, speed, cancel)
-        if samples.size == 0:
+        destination = chapter_path(folder, index, chapter.title, total=total)
+        try:
+            wrote = write_mp3_stream(
+                destination,
+                _iter_chapter_chunks(engine, chapter, voice, speed, cancel),
+                title=chapter.title,
+                album=path.stem,
+                track=index,
+                total=total,
+            )
+        except _ConversionCancelled:
+            logger.info("conversion cancelled mid-chapter: %s", path.name)
+            break
+        if not wrote:
             continue
-        destination = chapter_path(folder, index, chapter.title)
-        write_mp3(
-            destination,
-            samples,
-            rate,
-            title=chapter.title,
-            album=path.stem,
-            track=index,
-            total=total,
-        )
         written.append(destination)
         logger.info("wrote %s", destination)
     return written
 
 
-def _speak_chapter(engine, chapter: Chapter, voice: str, speed: float, cancel) -> tuple[np.ndarray, int]:
-    pieces: list[np.ndarray] = []
-    rate = 24000
+def _iter_chapter_chunks(engine, chapter: Chapter, voice: str, speed: float, cancel):
     stop = cancel or threading.Event()
     for sentence in split_for_speech(chapter.text, clean_pdf=False):
         if stop.is_set():
-            break
+            raise _ConversionCancelled()
         for audio in engine.synthesize(sentence, voice, speed, stop):
-            pieces.append(np.asarray(audio.samples, dtype=np.float32).reshape(-1))
-            rate = audio.sample_rate
+            if stop.is_set():
+                raise _ConversionCancelled()
+            samples = np.asarray(audio.samples, dtype=np.float32).reshape(-1)
+            if samples.size:
+                yield samples, int(audio.sample_rate)
+    if stop.is_set():
+        raise _ConversionCancelled()
+
+
+def _speak_chapter(engine, chapter: Chapter, voice: str, speed: float, cancel) -> tuple[np.ndarray, int]:
+    pieces: list[np.ndarray] = []
+    rate = 24000
+    try:
+        for samples, sample_rate in _iter_chapter_chunks(engine, chapter, voice, speed, cancel):
+            pieces.append(samples)
+            rate = sample_rate
+    except _ConversionCancelled:
+        pass
     if not pieces:
         return np.zeros(0, dtype=np.float32), rate
     return np.concatenate(pieces), rate

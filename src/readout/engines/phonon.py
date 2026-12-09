@@ -8,6 +8,8 @@ on CPU. Generation yields PCM while the rest of the utterance is still running.
 from __future__ import annotations
 
 import json
+import math
+import threading
 from pathlib import Path
 from typing import Iterator
 
@@ -27,6 +29,8 @@ def speed_to_duration_delta(speed: float) -> float:
     delta). The runtime asks for small deltas; values are clamped to ±0.5.
     """
     delta = 1.0 - float(speed)
+    if not math.isfinite(delta):
+        return 0.0
     if delta > 0.5:
         return 0.5
     if delta < -0.5:
@@ -85,56 +89,51 @@ class PhononEngine:
     def __init__(self, model_dir: Path, catalog_path: Path | None = None) -> None:
         self.model_dir = Path(model_dir)
         self.catalog_path = Path(catalog_path) if catalog_path else self.model_dir / "voices.en.jsonl"
+        self._lock = threading.RLock()
         self._tts = None
-        self._meta: list[dict] = []
         self._device = "not loaded"
         self._quant = QUANT
         self._runtime = ""
 
     def _ensure(self):
-        if self._tts is not None:
-            return self._tts
-        import ptts
+        with self._lock:
+            if self._tts is not None:
+                return self._tts
+            import ptts
 
-        logger = get_logger()
-        weights = self.model_dir / "model.q8.gguf"
-        if not weights.is_file():
-            raise FileNotFoundError(f"Phonon weights missing: {weights}")
-        devices = list(ptts.available_devices())
-        logger.info(
-            "Phonon runtime ptts %s devices=%s quants_include_q8=%s build=%s",
-            ptts.__version__,
-            devices,
-            QUANT in list(ptts.available_quants()),
-            ptts.build_info(),
-        )
-        kwargs = {
-            "quant": QUANT,
-            "lang": "en",
-            "rewrites": "all",
-            "device": "cpu",
-        }
-        if self.catalog_path.is_file():
-            kwargs["voice_catalog"] = str(self.catalog_path)
-        self._tts = ptts.TTS(str(self.model_dir), **kwargs)
-        if self.catalog_path.is_file():
-            self._tts.add_voice_catalog(str(self.catalog_path))
-            self._meta = [
-                json.loads(line)
-                for line in self.catalog_path.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            ]
-        self._device = str(self._tts.device)
-        self._quant = str(self._tts.quant)
-        self._runtime = ptts.__version__
-        logger.info(
-            "Phonon ready device=%s quant=%s sample_rate=%s voices=%s",
-            self._device,
-            self._quant,
-            self._tts.sample_rate,
-            len(self._tts.voices),
-        )
-        return self._tts
+            logger = get_logger()
+            weights = self.model_dir / "model.q8.gguf"
+            if not weights.is_file():
+                raise FileNotFoundError(f"Phonon weights missing: {weights}")
+            devices = list(ptts.available_devices())
+            logger.info(
+                "Phonon runtime ptts %s devices=%s quants_include_q8=%s build=%s",
+                ptts.__version__,
+                devices,
+                QUANT in list(ptts.available_quants()),
+                ptts.build_info(),
+            )
+            kwargs = {
+                "quant": QUANT,
+                "lang": "en",
+                "rewrites": "all",
+                "device": "cpu",
+            }
+            if self.catalog_path.is_file():
+                kwargs["voice_catalog"] = str(self.catalog_path)
+            tts = ptts.TTS(str(self.model_dir), **kwargs)
+            self._device = str(tts.device)
+            self._quant = str(tts.quant)
+            self._runtime = ptts.__version__
+            self._tts = tts
+            logger.info(
+                "Phonon ready device=%s quant=%s sample_rate=%s voices=%s",
+                self._device,
+                self._quant,
+                tts.sample_rate,
+                len(tts.voices),
+            )
+            return tts
 
     def device_summary(self) -> str:
         try:
@@ -161,7 +160,11 @@ class PhononEngine:
             yield from self._synthesize(text, voice, speed, stop)
 
     def _synthesize(self, text: str, voice: str, speed: float, stop) -> Iterator[AudioChunk]:
+        if stop.is_set():
+            return
         tts = self._ensure()
+        if stop.is_set():
+            return
         delta = speed_to_duration_delta(speed)
         tts.set_conditions({"duration_delta": f"{delta:.3f}"})
         get_logger().info("Phonon speak voice=%s speed=%.2f delta=%.3f", voice, speed, delta)

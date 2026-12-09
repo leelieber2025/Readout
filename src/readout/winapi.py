@@ -40,6 +40,7 @@ POINTER_SIZED = (ctypes.c_void_p, ctypes.c_ssize_t, ctypes.c_size_t)
 
 
 class WAVEFORMATEX(ctypes.Structure):
+    _pack_ = 1
     _fields_ = [
         ("wFormatTag", WORD),
         ("nChannels", WORD),
@@ -182,6 +183,7 @@ USER32_PROTOTYPES: list[tuple[str, list, object]] = [
     ("RegisterHotKey", [HWND, INT, UINT, UINT], BOOL),
     ("UnregisterHotKey", [HWND, INT], BOOL),
     ("RegisterClassW", [ctypes.POINTER(WNDCLASSW)], ATOM),
+    ("UnregisterClassW", [LPCWSTR, HINSTANCE], BOOL),
     (
         "CreateWindowExW",
         [DWORD, LPCWSTR, LPCWSTR, DWORD, INT, INT, INT, INT, HWND, HMENU, HINSTANCE, LPVOID],
@@ -193,7 +195,9 @@ USER32_PROTOTYPES: list[tuple[str, list, object]] = [
     ("TranslateMessage", [ctypes.POINTER(wintypes.MSG)], BOOL),
     ("DispatchMessageW", [ctypes.POINTER(wintypes.MSG)], LRESULT),
     ("SendMessageW", [HWND, UINT, WPARAM, LPARAM], LRESULT),
+    ("PostMessageW", [HWND, UINT, WPARAM, LPARAM], BOOL),
     ("PostThreadMessageW", [DWORD, UINT, WPARAM, LPARAM], BOOL),
+    ("PostQuitMessage", [INT], None),
     ("DestroyWindow", [HWND], BOOL),
     ("MessageBoxW", [HWND, LPCWSTR, LPCWSTR, UINT], INT),
     ("SendInput", [UINT, ctypes.POINTER(INPUT), INT], UINT),
@@ -228,6 +232,7 @@ WINMM_PROTOTYPES: list[tuple[str, list, object]] = [
 COMDLG32_PROTOTYPES: list[tuple[str, list, object]] = [
     ("GetSaveFileNameW", [ctypes.POINTER(OPENFILENAMEW)], BOOL),
     ("GetOpenFileNameW", [ctypes.POINTER(OPENFILENAMEW)], BOOL),
+    ("CommDlgExtendedError", [], DWORD),
 ]
 
 class BROWSEINFOW(ctypes.Structure):

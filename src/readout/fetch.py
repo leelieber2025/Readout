@@ -21,6 +21,10 @@ class DownloadError(Exception):
     pass
 
 
+class _CancelledError(DownloadError):
+    pass
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -38,6 +42,13 @@ def _opener() -> urllib.request.OpenerDirector:
         urllib.request.ProxyHandler(proxies),
         urllib.request.HTTPSHandler(context=ssl_context()),
     )
+
+
+def _sleep_cancelable(seconds: float, cancel) -> None:
+    if cancel is not None:
+        cancel.wait(seconds)
+    else:
+        time.sleep(seconds)
 
 
 def download_verified(
@@ -59,7 +70,7 @@ def download_verified(
     last: Exception | None = None
     for attempt in range(1, retries + 1):
         if cancel is not None and cancel.is_set():
-            raise DownloadError(f"download cancelled: {dest.name}")
+            raise _CancelledError(f"download cancelled: {dest.name}")
         try:
             _transfer(url, part, progress, cancel)
             digest = sha256_file(part)
@@ -70,11 +81,12 @@ def download_verified(
                 )
             os.replace(part, dest)
             return
-        except DownloadError:
+        except _CancelledError:
             raise
         except Exception as exc:
             last = exc
-            time.sleep(min(8, 2 ** (attempt - 1)))
+            if attempt < retries:
+                _sleep_cancelable(min(8, 2 ** (attempt - 1)), cancel)
     raise DownloadError(f"download failed for {dest.name}: {last}")
 
 
@@ -87,20 +99,28 @@ def _transfer(url: str, part: Path, progress: Progress | None, cancel) -> None:
     try:
         response = _opener().open(request, timeout=60)
     except urllib.error.HTTPError as exc:
-        if exc.code == 416 and existing:
+        code = exc.code
+        exc.close()
+        if code == 416 and existing:
             return
         raise
     with response:
         status = getattr(response, "status", None) or response.getcode()
-        if status == 200 and existing:
+        if status == 206 and existing:
+            content_range = response.headers.get("Content-Range", "")
+            if not content_range.startswith(f"bytes {existing}-"):
+                part.unlink(missing_ok=True)
+                raise OSError(f"unexpected Content-Range {content_range!r} for offset {existing}")
+            mode = "ab"
+        else:
             existing = 0
-        mode = "ab" if status == 206 else "wb"
+            mode = "wb"
         total = _total_size(response, existing, status)
         done = existing
         with part.open(mode) as handle:
             while True:
                 if cancel is not None and cancel.is_set():
-                    raise DownloadError(f"download cancelled: {part.name}")
+                    raise _CancelledError(f"download cancelled: {part.name}")
                 block = response.read(256 * 1024)
                 if not block:
                     break
@@ -108,6 +128,8 @@ def _transfer(url: str, part: Path, progress: Progress | None, cancel) -> None:
                 done += len(block)
                 if progress:
                     progress(part.name.removesuffix(".part"), done, total)
+        if total > 0 and done < total:
+            raise OSError(f"incomplete download: got {done} of {total} bytes")
 
 
 def _total_size(response, existing: int, status: int) -> int:

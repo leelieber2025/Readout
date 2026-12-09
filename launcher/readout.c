@@ -4,74 +4,130 @@
 #include <string.h>
 #include <windows.h>
 
+#define PATH_CAP 32768
+#define CMD_CAP 32768
+
 static void dirname_of(wchar_t *path) {
     wchar_t *slash = wcsrchr(path, L'\\');
-    if (slash) {
-        *slash = L'\0';
+    if (!slash) {
+        return;
     }
+    if (slash == path + 2 && path[1] == L':') {
+        slash[1] = L'\0';
+        return;
+    }
+    *slash = L'\0';
 }
 
-static void append_w(wchar_t *dest, size_t cap, const wchar_t *src) {
+static int append_w(wchar_t *dest, size_t cap, const wchar_t *src) {
     size_t used = wcslen(dest);
     size_t index = 0;
+    if (cap == 0) {
+        return 0;
+    }
     if (used >= cap) {
         dest[cap - 1] = L'\0';
-        return;
+        return 0;
     }
     while (src[index] && used + 1 < cap) {
         dest[used++] = src[index++];
     }
     dest[used] = L'\0';
+    return src[index] == L'\0';
+}
+
+static void format_ulong(DWORD value, wchar_t *out, size_t cap) {
+    wchar_t rev[32];
+    size_t n = 0;
+    size_t i = 0;
+    if (cap == 0) {
+        return;
+    }
+    do {
+        rev[n++] = (wchar_t)(L'0' + (value % 10));
+        value /= 10;
+    } while (value > 0 && n < 31);
+    while (n > 0 && i + 1 < cap) {
+        out[i++] = rev[--n];
+    }
+    out[i] = L'\0';
+}
+
+static int is_space_w(wchar_t c) {
+    return c == L' ' || c == L'\t';
 }
 
 static const wchar_t *args_after_exe(const wchar_t *command) {
+    while (is_space_w(*command)) {
+        command++;
+    }
     if (command[0] == L'"') {
         const wchar_t *end = wcschr(command + 1, L'"');
         if (!end) {
             return L"";
         }
         end++;
-        while (*end == L' ') {
+        while (is_space_w(*end)) {
             end++;
         }
         return end;
     }
-    while (*command && *command != L' ') {
+    while (*command && !is_space_w(*command)) {
         command++;
     }
-    while (*command == L' ') {
+    while (is_space_w(*command)) {
         command++;
     }
     return command;
 }
 
+static int join_path(const wchar_t *home, const wchar_t *suffix, wchar_t *out, size_t cap) {
+    size_t len = wcslen(home);
+    out[0] = L'\0';
+    if (!append_w(out, cap, home)) {
+        return 0;
+    }
+    if (len > 0 && home[len - 1] != L'\\') {
+        if (!append_w(out, cap, L"\\")) {
+            return 0;
+        }
+    }
+    return append_w(out, cap, suffix);
+}
+
 static void read_log_tail(const wchar_t *home, wchar_t *tail, size_t cap) {
-    wchar_t path[MAX_PATH];
-    char bytes[2400];
-    DWORD start;
-    DWORD size;
+    static wchar_t path[PATH_CAP];
+    char bytes[1801];
+    LARGE_INTEGER size;
+    LARGE_INTEGER start;
+    DWORD to_read;
     DWORD read = 0;
     HANDLE file;
     const char *body;
 
     tail[0] = L'\0';
-    lstrcpyW(path, home);
-    append_w(path, MAX_PATH, L"\\readout.log");
+    if (!join_path(home, L"readout.log", path, PATH_CAP)) {
+        append_w(tail, cap, L"(readout.log path is too long)");
+        return;
+    }
     file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) {
         append_w(tail, cap, L"(readout.log could not be read)");
         return;
     }
-    size = GetFileSize(file, NULL);
-    if (size == INVALID_FILE_SIZE || size == 0) {
+    if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0) {
         CloseHandle(file);
         append_w(tail, cap, L"(readout.log is empty)");
         return;
     }
-    start = size > 1800 ? size - 1800 : 0;
-    SetFilePointer(file, (LONG)start, NULL, FILE_BEGIN);
-    if (!ReadFile(file, bytes, sizeof(bytes) - 1, &read, NULL)) {
+    start.QuadPart = size.QuadPart > 1800 ? size.QuadPart - 1800 : 0;
+    SetFilePointerEx(file, start, NULL, FILE_BEGIN);
+    to_read = (DWORD)(sizeof(bytes) - 1);
+    if (cap > 1 && to_read >= (DWORD)cap) {
+        to_read = (DWORD)(cap - 1);
+    }
+    if (!ReadFile(file, bytes, to_read, &read, NULL)) {
         CloseHandle(file);
         append_w(tail, cap, L"(failed to read readout.log)");
         return;
@@ -79,14 +135,20 @@ static void read_log_tail(const wchar_t *home, wchar_t *tail, size_t cap) {
     CloseHandle(file);
     bytes[read] = '\0';
     body = bytes;
-    if (start > 0) {
+    if (start.QuadPart > 0) {
         const char *newline = strchr(body, '\n');
         if (newline && newline[1]) {
             body = newline + 1;
+        } else {
+            while (*body && (((unsigned char)*body) & 0xC0) == 0x80) {
+                body++;
+            }
         }
     }
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, body, -1, tail, (int)cap)) {
-        MultiByteToWideChar(CP_ACP, 0, body, -1, tail, (int)cap);
+        if (!MultiByteToWideChar(CP_ACP, 0, body, -1, tail, (int)cap)) {
+            append_w(tail, cap, L"(could not decode readout.log)");
+        }
     }
     tail[cap - 1] = L'\0';
 }
@@ -97,7 +159,7 @@ static void show_failure(const wchar_t *home, DWORD code) {
     wchar_t code_text[32];
 
     message[0] = L'\0';
-    wsprintfW(code_text, L"%lu", code);
+    format_ulong(code, code_text, 32);
     append_w(message, 4096, L"ReadOut exited with code ");
     append_w(message, 4096, code_text);
     append_w(message, 4096, L".\n\n");
@@ -107,28 +169,38 @@ static void show_failure(const wchar_t *home, DWORD code) {
 }
 
 int WINAPI WinMain(HINSTANCE instance, HINSTANCE prev, LPSTR command, int show) {
-    wchar_t home[MAX_PATH];
-    wchar_t python[MAX_PATH];
-    wchar_t cmdline[32768];
+    static wchar_t home[PATH_CAP];
+    static wchar_t python[PATH_CAP];
+    static wchar_t cmdline[CMD_CAP];
     const wchar_t *rest;
+    DWORD home_len;
+    int ok;
     (void)instance;
     (void)prev;
     (void)command;
     (void)show;
 
-    if (!GetModuleFileNameW(NULL, home, MAX_PATH)) {
+    home_len = GetModuleFileNameW(NULL, home, PATH_CAP);
+    if (home_len == 0 || home_len >= PATH_CAP) {
+        MessageBoxW(NULL, L"ReadOut could not determine its installation path.", L"ReadOut", MB_ICONERROR);
         return 1;
     }
     dirname_of(home);
-    wsprintfW(python, L"%s\\runtime\\pythonw.exe", home);
+    if (!join_path(home, L"runtime\\pythonw.exe", python, PATH_CAP)) {
+        MessageBoxW(NULL, L"ReadOut installation path is too long.", L"ReadOut", MB_ICONERROR);
+        return 1;
+    }
     rest = args_after_exe(GetCommandLineW());
     cmdline[0] = L'\0';
-    append_w(cmdline, 32768, L"\"");
-    append_w(cmdline, 32768, python);
-    append_w(cmdline, 32768, L"\" -m readout");
-    if (rest && rest[0]) {
-        append_w(cmdline, 32768, L" ");
-        append_w(cmdline, 32768, rest);
+    ok = append_w(cmdline, CMD_CAP, L"\"")
+         && append_w(cmdline, CMD_CAP, python)
+         && append_w(cmdline, CMD_CAP, L"\" -m readout");
+    if (ok && rest && rest[0]) {
+        ok = append_w(cmdline, CMD_CAP, L" ") && append_w(cmdline, CMD_CAP, rest);
+    }
+    if (!ok) {
+        MessageBoxW(NULL, L"ReadOut command line is too long.", L"ReadOut", MB_ICONERROR);
+        return 1;
     }
 
     SetCurrentDirectoryW(home);
@@ -145,10 +217,14 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE prev, LPSTR command, int show) 
 
     if (!CreateProcessW(python, cmdline, NULL, NULL, FALSE, CREATE_NO_WINDOW,
                         NULL, home, &startup, &process)) {
-        wchar_t message[512];
-        wsprintfW(message,
-                  L"ReadOut could not start the bundled Python.\n%s\nWindows error %lu",
-                  python, GetLastError());
+        wchar_t message[1024];
+        wchar_t err_text[32];
+        format_ulong(GetLastError(), err_text, 32);
+        message[0] = L'\0';
+        append_w(message, 1024, L"ReadOut could not start the bundled Python.\n");
+        append_w(message, 1024, python);
+        append_w(message, 1024, L"\nWindows error ");
+        append_w(message, 1024, err_text);
         MessageBoxW(NULL, message, L"ReadOut", MB_ICONERROR);
         return 1;
     }

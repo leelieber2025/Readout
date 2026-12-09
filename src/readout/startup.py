@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -24,16 +25,25 @@ def registered_path(value: str | None) -> str:
     text = value.strip()
     if text.startswith('"'):
         end = text.find('"', 1)
+        if end == 1:
+            return ""
         if end > 1:
             return text[1:end]
+        return text[1:].strip()
     return text.split()[0] if text else ""
+
+
+def _norm_exe(path_text: str) -> str:
+    normalized = path_text.replace("\\", "/")
+    normalized = os.path.normpath(normalized).replace("\\", "/")
+    return normalized.casefold()
 
 
 def same_exe(registered: str | None, exe: Path) -> bool:
     current = registered_path(registered)
     if not current:
         return False
-    return Path(current).as_posix().casefold() == Path(exe).as_posix().casefold()
+    return _norm_exe(current) == _norm_exe(str(exe))
 
 
 def startup_state(registered: str | None, exe: Path) -> str:
@@ -85,7 +95,10 @@ def set_enabled(home: Path, enabled: bool) -> None:
     if sys.platform != "win32":
         return
     if enabled:
-        _write_value(quote_exe(exe_path(home)))
+        exe = exe_path(home)
+        if not exe.is_file():
+            raise FileNotFoundError(f"ReadOut.exe not found in {home}")
+        _write_value(quote_exe(exe))
     else:
         _delete_value()
 
@@ -99,7 +112,7 @@ def reconcile_moved_install(home: Path) -> str:
         return "absent"
     exe = exe_path(home)
     state = startup_state(_read_value(), exe)
-    if state == "moved":
+    if state == "moved" and exe.is_file():
         _write_value(quote_exe(exe))
         return "current"
     return state

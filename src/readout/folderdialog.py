@@ -33,29 +33,37 @@ def choose_output_folder(title: str, initial: Path | None = None) -> Path | None
     """Ask where to save. None means the user cancelled or this is not Windows."""
     if sys.platform != "win32":
         return None
-    from readout.winapi import bind
+    from readout.logutil import get_logger
+    from readout.winapi import bind, ole32
 
     bind()
-    _init_com()
+    logger = get_logger()
+    com_inited = _init_com()
     try:
-        chosen = _file_dialog(title, initial)
-    except OSError:
-        chosen = None
-        modern_failed = True
-    else:
-        modern_failed = False
-    if chosen is not None or not modern_failed:
-        return chosen
-    return _browse_folder(title, initial)
+        try:
+            chosen = _file_dialog(title, initial)
+        except Exception as exc:
+            logger.warning("IFileDialog failed (%s); falling back to SHBrowseForFolderW", exc)
+            chosen = None
+            modern_failed = True
+        else:
+            modern_failed = False
+        if chosen is not None or not modern_failed:
+            return chosen
+        return _browse_folder(title, initial)
+    finally:
+        if com_inited and ole32 is not None:
+            ole32.CoUninitialize()
 
 
-def _init_com() -> None:
+def _init_com() -> bool:
     from readout.winapi import ole32
 
     assert ole32 is not None
-    # S_OK and S_FALSE both mean this thread can show a dialog.
-    # RPC_E_CHANGED_MODE means COM is already up in another apartment; still try.
-    ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+    # S_OK (0) and S_FALSE (1) both require a matching CoUninitialize().
+    # RPC_E_CHANGED_MODE (< 0) means COM is already up in another apartment; do not uninitialize.
+    hr = int(ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED))
+    return hr >= 0
 
 
 def _guid(text: str):
@@ -150,11 +158,13 @@ def _file_dialog(title: str, initial: Path | None) -> Path | None:
                 [ctypes.c_uint32, ctypes.POINTER(ctypes.c_wchar_p)],
                 (0x80058000, ctypes.byref(name)),
             )
-            if named < 0 or not name.value:
-                raise OSError(f"GetDisplayName failed ({named & 0xFFFFFFFF:08X})")
-            path = Path(name.value)
-            ole32.CoTaskMemFree(name)
-            return path
+            try:
+                if named < 0 or not name.value:
+                    raise OSError(f"GetDisplayName failed ({named & 0xFFFFFFFF:08X})")
+                return Path(name.value)
+            finally:
+                if name.value is not None:
+                    ole32.CoTaskMemFree(name)
         finally:
             _release(result)
     finally:

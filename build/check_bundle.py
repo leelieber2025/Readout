@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import email
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -12,7 +13,7 @@ from pathlib import Path
 
 
 def _normalize(name: str) -> str:
-    return name.lower().replace("_", "-")
+    return re.sub(r"[-_.]+", "-", name).lower()
 
 
 def _dist_name(text: str) -> str:
@@ -20,12 +21,18 @@ def _dist_name(text: str) -> str:
     return (message.get("Name") or "").strip()
 
 
+def _dist_version(text: str) -> str:
+    message = email.message_from_string(text)
+    return (message.get("Version") or "").strip()
+
+
 def installed(site: Path) -> dict[str, str]:
     found = {}
     for metadata in site.glob("*.dist-info/METADATA"):
-        name = _dist_name(metadata.read_text(encoding="utf-8", errors="replace"))
+        text = metadata.read_text(encoding="utf-8", errors="replace")
+        name = _dist_name(text)
         if name:
-            found[_normalize(name)] = name
+            found[_normalize(name)] = _dist_version(text) or name
     return found
 
 
@@ -51,6 +58,7 @@ def _applies(marker: str | None) -> bool:
 
 def missing_requirements(site: Path) -> list[str]:
     from packaging.requirements import Requirement
+    from packaging.version import InvalidVersion, Version
 
     have = installed(site)
     missing = []
@@ -63,11 +71,19 @@ def missing_requirements(site: Path) -> list[str]:
             if not _applies(str(requirement.marker) if requirement.marker else None):
                 continue
             name = _normalize(requirement.name)
-            if name in have:
+            matched_ver = have.get(name)
+            if matched_ver is None and name == "onnxruntime":
+                matched_ver = have.get("onnxruntime-directml")
+            if matched_ver is None:
+                missing.append(f"{owner} requires {raw}")
                 continue
-            if name == "onnxruntime" and "onnxruntime-directml" in have:
-                continue
-            missing.append(f"{owner} requires {raw}")
+            if requirement.specifier:
+                try:
+                    ver = Version(matched_ver)
+                except InvalidVersion:
+                    continue
+                if ver not in requirement.specifier:
+                    missing.append(f"{owner} requires {raw} (installed {matched_ver})")
     return missing
 
 
@@ -80,19 +96,20 @@ def import_pure(site: Path) -> None:
     if scratch.exists():
         shutil.rmtree(scratch)
     scratch.mkdir()
-    for child in site.iterdir():
-        if child.suffix == ".dist-info":
-            continue
-        if child.is_dir() and _native(child):
-            continue
-        if child.is_file() and child.suffix.lower() in {".pyd", ".dll"}:
-            continue
-        target = scratch / child.name
-        if child.is_dir():
-            shutil.copytree(child, target)
-        else:
-            shutil.copy2(child, target)
-    script = r"""
+    try:
+        for child in site.iterdir():
+            if child.suffix == ".dist-info":
+                continue
+            if child.is_dir() and _native(child):
+                continue
+            if child.is_file() and child.suffix.lower() in {".pyd", ".dll"}:
+                continue
+            target = scratch / child.name
+            if child.is_dir():
+                shutil.copytree(child, target)
+            else:
+                shutil.copy2(child, target)
+        script = r"""
 import os, sys, types
 import ctypes as real
 missing = {"WinDLL": real.CDLL, "WINFUNCTYPE": real.CFUNCTYPE, "HRESULT": real.c_long}
@@ -125,18 +142,19 @@ if "pystray._win32" not in sys.modules:
     raise SystemExit("pystray did not load its Win32 backend")
 print("win32-imports-ok")
 """
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(scratch) + os.pathsep + env.get("PYTHONPATH", "")
-    completed = subprocess.run(
-        [sys.executable, "-c", script],
-        env=env,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    if completed.returncode != 0 or "win32-imports-ok" not in completed.stdout:
-        raise SystemExit("Windows-like imports failed:\n" + completed.stdout + completed.stderr)
-    shutil.rmtree(scratch, ignore_errors=True)
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(scratch)
+        completed = subprocess.run(
+            [sys.executable, "-S", "-c", script],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if completed.returncode != 0 or "win32-imports-ok" not in completed.stdout:
+            raise SystemExit("Windows-like imports failed:\n" + completed.stdout + completed.stderr)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 def check_site(site: Path) -> None:
@@ -175,7 +193,7 @@ def check_site(site: Path) -> None:
 def import_tls(site: Path) -> None:
     """truststore and certifi are pure Python and must import from the staged tree."""
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(site) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(site)
     script = r"""
 import os, ssl
 import truststore
@@ -189,7 +207,7 @@ if context.verify_mode == ssl.CERT_NONE or not context.check_hostname:
 print("tls-libs-ok")
 """
     completed = subprocess.run(
-        [sys.executable, "-c", script],
+        [sys.executable, "-S", "-c", script],
         env=env,
         text=True,
         capture_output=True,

@@ -63,16 +63,18 @@ class ClipboardDebounce:
         self._at = 0.0
 
     def accept(self, text: str, now: float) -> bool:
+        normalized = text.strip()
         with self._lock:
-            if self._text == text and (now - self._at) < self.window:
+            if self._text == normalized and (now - self._at) < self.window:
                 return False
-            self._text = text
+            self._text = normalized
             self._at = now
             return True
 
     def mark_seen(self, text: str, now: float) -> None:
+        normalized = text.strip()
         with self._lock:
-            self._text = text
+            self._text = normalized
             self._at = now
 
 
@@ -151,9 +153,11 @@ def copy_selection_to_clipboard(timeout: float = 0.45) -> str:
             _VK_RCONTROL,
             _VK_CONTROL,
         )
+        if user32.GetAsyncKeyState(vk) & 0x8000
     ]
-    _send_keys(release_events)
-    time.sleep(0.02)
+    if release_events:
+        _send_keys(release_events)
+        time.sleep(0.02)
     _send_keys(
         [
             _key_event(_VK_CONTROL, up=False),
@@ -195,7 +199,7 @@ def choose_save_wav_path(initial_dir: Path, default_name: str) -> Path | None:
         return None
     chosen = Path(buf.value)
     if chosen.suffix.lower() != ".wav":
-        chosen = chosen.with_suffix(".wav")
+        chosen = chosen.with_name(chosen.name + ".wav")
     return chosen
 
 
@@ -216,36 +220,44 @@ def choose_open_documents() -> list[Path]:
         return []
     bind()
     assert comdlg32 is not None
-    from readout.winapi import COINIT_APARTMENTTHREADED, ole32
-
-    if ole32 is not None:
-        ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
     from readout.winapi import (
+        COINIT_APARTMENTTHREADED,
         OFN_ALLOWMULTISELECT,
         OFN_EXPLORER,
         OFN_FILEMUSTEXIST,
         OFN_NOCHANGEDIR,
         OFN_PATHMUSTEXIST,
         OPENFILENAMEW,
+        ole32,
     )
 
-    buf = ctypes.create_unicode_buffer(32768)
-    ofn = OPENFILENAMEW()
-    ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
-    ofn.lpstrFilter = (
-        "Documents (*.pdf;*.docx;*.txt;*.md)\0*.pdf;*.docx;*.txt;*.md;*.markdown\0"
-        "All files (*.*)\0*.*\0\0"
-    )
-    ofn.nFilterIndex = 1
-    ofn.lpstrFile = ctypes.addressof(buf)
-    ofn.nMaxFile = len(buf)
-    ofn.lpstrTitle = "Convert documents to MP3"
-    ofn.Flags = (
-        OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
-    )
-    if not comdlg32.GetOpenFileNameW(ctypes.byref(ofn)):
-        return []
-    return [Path(item) for item in _split_multisz(buf)]
+    com_inited = False
+    if ole32 is not None:
+        com_inited = int(ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)) >= 0
+    try:
+        buf = ctypes.create_unicode_buffer(32768)
+        ofn = OPENFILENAMEW()
+        ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
+        ofn.lpstrFilter = (
+            "Documents (*.pdf;*.docx;*.txt;*.md)\0*.pdf;*.docx;*.txt;*.md;*.markdown\0"
+            "All files (*.*)\0*.*\0\0"
+        )
+        ofn.nFilterIndex = 1
+        ofn.lpstrFile = ctypes.addressof(buf)
+        ofn.nMaxFile = len(buf)
+        ofn.lpstrTitle = "Convert documents to MP3"
+        ofn.Flags = (
+            OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+        )
+        if not comdlg32.GetOpenFileNameW(ctypes.byref(ofn)):
+            err = int(comdlg32.CommDlgExtendedError())
+            if err != 0:
+                get_logger().error("GetOpenFileNameW failed (CommDlgExtendedError=0x%04X)", err)
+            return []
+        return [Path(item) for item in _split_multisz(buf)]
+    finally:
+        if com_inited and ole32 is not None:
+            ole32.CoUninitialize()
 
 
 def choose_folder(title: str) -> Path | None:
@@ -253,22 +265,36 @@ def choose_folder(title: str) -> Path | None:
     if sys.platform != "win32":
         return None
     bind()
-    from readout.winapi import BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, ole32, shell32
+    from readout.winapi import (
+        BIF_NEWDIALOGSTYLE,
+        BIF_RETURNONLYFSDIRS,
+        BROWSEINFOW,
+        COINIT_APARTMENTTHREADED,
+        ole32,
+        shell32,
+    )
 
     assert ole32 is not None and shell32 is not None
-    ole32.CoInitialize(None)
-    display = ctypes.create_unicode_buffer(260)
-    info = BROWSEINFOW()
-    info.pszDisplayName = ctypes.cast(display, ctypes.c_wchar_p)
-    info.lpszTitle = title
-    info.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE
-    pidl = shell32.SHBrowseForFolderW(ctypes.byref(info))
-    if not pidl:
-        return None
-    path_buf = ctypes.create_unicode_buffer(32768)
-    if not shell32.SHGetPathFromIDListW(pidl, path_buf):
-        return None
-    return Path(path_buf.value)
+    com_inited = int(ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)) >= 0
+    try:
+        display = ctypes.create_unicode_buffer(260)
+        info = BROWSEINFOW()
+        info.pszDisplayName = ctypes.cast(display, ctypes.c_wchar_p)
+        info.lpszTitle = title
+        info.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE
+        pidl = shell32.SHBrowseForFolderW(ctypes.byref(info))
+        if not pidl:
+            return None
+        try:
+            path_buf = ctypes.create_unicode_buffer(32768)
+            if not shell32.SHGetPathFromIDListW(pidl, path_buf):
+                return None
+            return Path(path_buf.value)
+        finally:
+            ole32.CoTaskMemFree(pidl)
+    finally:
+        if com_inited:
+            ole32.CoUninitialize()
 
 
 class WinLoop:
@@ -300,23 +326,33 @@ class WinLoop:
         self._thread_id = 0
         self._hwnd = None
         self._wndproc = None
+        self._ready = threading.Event()
+        self._suppress_clipboard_until = 0.0
         self._clipboard = ClipboardDebounce()
 
     def mark_clipboard_seen(self, text: str) -> None:
         self._clipboard.mark_seen(text, time.monotonic())
 
+    def suppress_clipboard(self, seconds: float = 0.8) -> None:
+        self._suppress_clipboard_until = max(self._suppress_clipboard_until, time.monotonic() + seconds)
+
     def start(self) -> None:
         if sys.platform != "win32":
             raise RuntimeError("the hotkey loop requires Windows")
+        self._ready.clear()
         self._thread = logged_thread(self._run, name="readout-win")
         self._thread.start()
 
     def close(self) -> None:
-        if sys.platform != "win32" or not self._thread_id:
+        if sys.platform != "win32":
             return
+        self._ready.wait(timeout=2.0)
         bind()
         assert user32 is not None
-        user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
+        if self._hwnd:
+            user32.PostMessageW(self._hwnd, 0x0010, 0, 0)  # WM_CLOSE
+        elif self._thread_id:
+            user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
         if self._thread is not None:
             self._thread.join(timeout=3)
 
@@ -337,11 +373,20 @@ class WinLoop:
                 self._spawn("readout-hotkey-pause", self.on_pause)
             return 0
         if msg == WM_CLIPBOARDUPDATE:
+            now = time.monotonic()
+            if now < self._suppress_clipboard_until:
+                return 0
             text = read_clipboard()
-            if text and self._clipboard.accept(text, time.monotonic()):
+            if text and self._clipboard.accept(text, now):
                 self._spawn("readout-clipboard", self.on_clipboard, text)
             elif text:
                 get_logger().info("ignored duplicate clipboard update")
+            return 0
+        if msg == 0x0010:  # WM_CLOSE
+            user32.DestroyWindow(hwnd)
+            return 0
+        if msg == 0x0002:  # WM_DESTROY
+            user32.PostQuitMessage(0)
             return 0
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
@@ -390,6 +435,7 @@ class WinLoop:
             # 1410: class already registered in this process.
             if error not in (1410,):
                 logger.error("RegisterClassW failed: %s", error)
+                self._ready.set()
                 return
         hwnd = user32.CreateWindowExW(
             0,
@@ -407,8 +453,10 @@ class WinLoop:
         )
         if not hwnd:
             logger.error("CreateWindowExW failed: %s", ctypes.get_last_error())
+            self._ready.set()
             return
         self._hwnd = hwnd
+        self._ready.set()
         user32.ShowWindow(hwnd, SW_HIDE)
         if not user32.AddClipboardFormatListener(hwnd):
             logger.error("clipboard listener failed: %s", ctypes.get_last_error())
@@ -436,6 +484,8 @@ class WinLoop:
             user32.UnregisterHotKey(hwnd, ident)
         user32.RemoveClipboardFormatListener(hwnd)
         user32.DestroyWindow(hwnd)
+        self._hwnd = None
+        user32.UnregisterClassW(class_name, instance)
 
     def _register(self, ident: int, spec: str) -> bool:
         logger = get_logger()
