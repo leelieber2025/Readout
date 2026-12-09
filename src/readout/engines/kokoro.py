@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
+import tempfile
+import threading
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -69,9 +72,17 @@ def ensure_dml_model(original: Path) -> Path:
             f"patched Kokoro is {len(patched)} bytes sha256 {digest}, expected {DML_MODEL_SIZE} {DML_MODEL_SHA256}"
         )
     dest.parent.mkdir(parents=True, exist_ok=True)
-    temporary = dest.with_name(dest.name + ".tmp")
-    temporary.write_bytes(patched)
-    os.replace(temporary, dest)
+    fd, raw_tmp = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
+    temporary = Path(raw_tmp)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(patched)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, dest)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
     logger.info("wrote %s (%s bytes)", dest.name, len(patched))
     return dest
 
@@ -121,6 +132,7 @@ class KokoroEngine:
         self.model_path = Path(model_path)
         self.voices_path = Path(voices_path)
         self.preference = preference
+        self._lock = threading.RLock()
         self._kokoro = None
         self._active = "not loaded"
         self._detail = ""
@@ -149,6 +161,25 @@ class KokoroEngine:
             providers=ort_providers,
         )
 
+    def _build_kokoro(
+        self,
+        providers: list[str],
+        disable_fusion: bool,
+        model_path: Path | None = None,
+        device_id: int | None = None,
+    ):
+        from kokoro_onnx import Kokoro
+
+        path = Path(model_path) if model_path is not None else self.model_path
+        session = self._session(providers, disable_fusion, path, device_id)
+        # Kokoro.from_session reads this private attribute to validate the file.
+        session._model_path = str(path)
+        kokoro = Kokoro.from_session(session, str(self.voices_path))
+        active = list(session.get_providers())
+        active_label = provider_label(active)
+        detail = ", ".join(active) + (" · fusion off" if disable_fusion else "")
+        return kokoro, active_label, detail
+
     def _install(
         self,
         providers: list[str],
@@ -156,21 +187,15 @@ class KokoroEngine:
         model_path: Path | None = None,
         device_id: int | None = None,
     ) -> None:
-        from kokoro_onnx import Kokoro
+        kokoro, active_label, detail = self._build_kokoro(providers, disable_fusion, model_path, device_id)
+        self._kokoro = kokoro
+        self._active = active_label
+        self._detail = detail
 
-        path = Path(model_path) if model_path is not None else self.model_path
-        session = self._session(providers, disable_fusion, path, device_id)
-        # Kokoro.from_session reads this private attribute to validate the file.
-        session._model_path = str(path)
-        self._kokoro = Kokoro.from_session(session, str(self.voices_path))
-        active = list(session.get_providers())
-        self._active = provider_label(active)
-        self._detail = ", ".join(active) + (" · fusion off" if disable_fusion else "")
-
-    def _warmup(self) -> None:
-        if self._kokoro is None:
+    def _warmup_instance(self, kokoro) -> None:
+        if kokoro is None:
             raise RuntimeError("Kokoro session is not loaded")
-        self._kokoro.create(
+        kokoro.create(
             _WARMUP_TEXT,
             voice=_WARMUP_VOICE,
             speed=1.0,
@@ -178,67 +203,84 @@ class KokoroEngine:
             trim=True,
         )
 
+    def _warmup(self) -> None:
+        self._warmup_instance(self._kokoro)
+
     def _switch_to_cpu(self, reason: BaseException) -> None:
-        logger = get_logger()
-        self._fallback_reason = f"{type(reason).__name__}: {reason}"
-        logger.warning("Kokoro DirectML failed (%s); loading the CPU provider", reason)
-        self._kokoro = None
-        self._install([CPU], False)
-        self._active = "CPU"
-        logger.info("Kokoro CPU session ready after DirectML failure")
+        with self._lock:
+            logger = get_logger()
+            self._fallback_reason = f"{type(reason).__name__}: {reason}"
+            logger.warning("Kokoro DirectML failed (%s); loading the CPU provider", reason)
+            self._kokoro = None
+            kokoro, _active, detail = self._build_kokoro([CPU], False)
+            self._kokoro = kokoro
+            self._active = "CPU"
+            self._detail = detail
+            logger.info("Kokoro CPU session ready after DirectML failure")
 
     def _ensure(self):
-        if self._kokoro is not None:
-            return self._kokoro
-        import onnxruntime as ort
+        with self._lock:
+            if self._kokoro is not None:
+                return self._kokoro
+            import onnxruntime as ort
 
-        logger = get_logger()
-        if not self.model_path.is_file():
-            raise FileNotFoundError(f"Kokoro model missing: {self.model_path}")
-        if not self.voices_path.is_file():
-            raise FileNotFoundError(f"Kokoro voices missing: {self.voices_path}")
-        self._available = list(ort.get_available_providers())
-        logger.info(
-            "Kokoro ONNX available=%s preference=%s",
-            self._available,
-            self.preference,
-        )
-        if self.preference != "cpu" and DIRECTML in self._available:
-            chosen = choose_dml_device_id()
-            device_ids = [chosen] if chosen == 0 else [chosen, 0]
-            errors: list[BaseException] = []
-            for device_id in device_ids:
-                try:
-                    patched = ensure_dml_model(self.model_path)
-                    providers = [DIRECTML]
-                    if CPU in self._available:
-                        providers.append(CPU)
-                    self._kokoro = None
-                    self._install(providers, False, patched, device_id)
-                    self._warmup()
-                    logger.info(
-                        "Kokoro ready provider=%s (%s) device_id=%s voices=%s",
-                        self._active,
-                        self._detail,
-                        device_id,
-                        len(self._kokoro.get_voices()),
-                    )
-                    return self._kokoro
-                except Exception as exc:
-                    errors.append(exc)
-                    self._kokoro = None
-                    logger.warning("Kokoro DirectML device_id=%s failed: %s", device_id, exc)
-            self._fallback_reason = str(errors[-1]) if errors else "DirectML warm-up failed"
-            logger.warning("Kokoro is on CPU because DirectML could not synthesize: %s", self._fallback_reason)
-        self._install([CPU], False, self.model_path, None)
-        self._warmup()
-        logger.info(
-            "Kokoro ready provider=%s (%s) voices=%s",
-            self._active,
-            self._detail,
-            len(self._kokoro.get_voices()),
-        )
-        return self._kokoro
+            logger = get_logger()
+            if not self.model_path.is_file():
+                raise FileNotFoundError(f"Kokoro model missing: {self.model_path}")
+            if not self.voices_path.is_file():
+                raise FileNotFoundError(f"Kokoro voices missing: {self.voices_path}")
+            self._available = list(ort.get_available_providers())
+            logger.info(
+                "Kokoro ONNX available=%s preference=%s",
+                self._available,
+                self.preference,
+            )
+            pref = (self.preference or "auto").lower()
+            if pref != "cpu" and DIRECTML in self._available:
+                chosen = choose_dml_device_id()
+                device_ids = [chosen] if chosen == 0 else [chosen, 0]
+                errors: list[BaseException] = []
+                for device_id in device_ids:
+                    try:
+                        patched = ensure_dml_model(self.model_path)
+                        providers = [DIRECTML]
+                        if CPU in self._available:
+                            providers.append(CPU)
+                        kokoro, active_label, detail = self._build_kokoro(providers, False, patched, device_id)
+                        if active_label != "DirectML":
+                            raise RuntimeError(
+                                f"DirectML device_id={device_id} silently fell back to {detail}"
+                            )
+                        self._warmup_instance(kokoro)
+                        self._kokoro = kokoro
+                        self._active = active_label
+                        self._detail = detail
+                        logger.info(
+                            "Kokoro ready provider=%s (%s) device_id=%s voices=%s",
+                            self._active,
+                            self._detail,
+                            device_id,
+                            len(self._kokoro.get_voices()),
+                        )
+                        return self._kokoro
+                    except Exception as exc:
+                        errors.append(exc)
+                        self._kokoro = None
+                        logger.warning("Kokoro DirectML device_id=%s failed: %s", device_id, exc)
+                self._fallback_reason = str(errors[-1]) if errors else "DirectML warm-up failed"
+                logger.warning("Kokoro is on CPU because DirectML could not synthesize: %s", self._fallback_reason)
+            kokoro, active_label, detail = self._build_kokoro([CPU], False, self.model_path, None)
+            self._warmup_instance(kokoro)
+            self._kokoro = kokoro
+            self._active = active_label
+            self._detail = detail
+            logger.info(
+                "Kokoro ready provider=%s (%s) voices=%s",
+                self._active,
+                self._detail,
+                len(self._kokoro.get_voices()),
+            )
+            return self._kokoro
 
     def device_summary(self) -> str:
         try:
@@ -266,7 +308,10 @@ class KokoroEngine:
 
     def _synthesize_once(self, text: str, voice: str, speed: float) -> AudioChunk | None:
         kokoro = self._ensure()
-        speed = min(2.0, max(0.5, float(speed)))
+        raw_speed = float(speed)
+        if not math.isfinite(raw_speed):
+            raw_speed = 1.0
+        speed = min(2.0, max(0.5, raw_speed))
         lang = kokoro_lang(voice)
         get_logger().info(
             "Kokoro speak voice=%s lang=%s speed=%.2f provider=%s",
@@ -290,21 +335,25 @@ class KokoroEngine:
     def synthesize(self, text: str, voice: str, speed: float, stop) -> Iterator[AudioChunk]:
         from readout.runtime import synth_lock
 
-        with synth_lock:
-            yield from self._synthesize(text, voice, speed, stop)
-
-    def _synthesize(self, text: str, voice: str, speed: float, stop) -> Iterator[AudioChunk]:
         if stop.is_set():
             return
+        with synth_lock:
+            chunk = self._synthesize_chunk(text, voice, speed, stop)
+        if stop.is_set() or chunk is None:
+            return
+        yield chunk
+
+    def _synthesize_chunk(self, text: str, voice: str, speed: float, stop) -> AudioChunk | None:
+        if stop.is_set():
+            return None
         try:
-            chunk = self._synthesize_once(text, voice, speed)
+            return self._synthesize_once(text, voice, speed)
+        except (KeyError, ValueError, TypeError):
+            raise
         except Exception as exc:
             if self._active != "DirectML":
                 raise
             self._switch_to_cpu(exc)
             if stop.is_set():
-                return
-            chunk = self._synthesize_once(text, voice, speed)
-        if stop.is_set() or chunk is None:
-            return
-        yield chunk
+                return None
+            return self._synthesize_once(text, voice, speed)

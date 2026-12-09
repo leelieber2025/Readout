@@ -103,10 +103,13 @@ class App:
         self._engines: dict = {}
         self._lock = threading.Lock()
         self._exporting = threading.Lock()
+        self._models_lock = threading.Lock()
+        self._convert_lock = threading.Lock()
         self._model_lines = ["Phonon 31M: not checked", "Kokoro 82M fp32: not checked"]
         self._model_cancel = threading.Event()
         self._convert_cancel = threading.Event()
         self._converting = False
+        self._quitting = False
         self.status = {
             "phonon": "Phonon 31M · loading on first use",
             "kokoro": "Kokoro 82M fp32 · not loaded",
@@ -128,12 +131,29 @@ class App:
     def _voice_catalog(self, engine_name: str | None = None):
         name = engine_name or self.config.engine
         if name == "phonon":
-            catalog = phonon_voice_catalog(model_root(self.home) / "phonon" / "voices.en.jsonl")
-            if catalog:
-                return catalog
-        elif name == "kokoro":
+            return phonon_voice_catalog(model_root(self.home) / "phonon" / "voices.en.jsonl")
+        if name == "kokoro":
             return kokoro_voice_catalog()
-        return self.engine(name).voices()
+        return []
+
+    def _update_menu(self) -> None:
+        icon = self._icon
+        if icon is None or self._quitting:
+            return
+        try:
+            icon.update_menu()
+        except Exception:
+            get_logger().exception("tray menu refresh failed")
+
+    def _speaker_state(self) -> str:
+        if self.speaker.paused:
+            return "paused"
+        if self.speaker.active:
+            return "speaking"
+        return "idle"
+
+    def _restore_tray(self) -> None:
+        self._on_speaker_state(self._speaker_state())
 
     def _save(self) -> None:
         save_config(self.config_path, self.config)
@@ -152,7 +172,7 @@ class App:
 
     def _on_speaker_state(self, state: str) -> None:
         icon = self._icon
-        if icon is None:
+        if icon is None or self._quitting:
             return
         try:
             if state in self._icons:
@@ -184,6 +204,8 @@ class App:
     def read_selection_aloud(self) -> None:
         if self.speaker.active:
             self.speaker.stop()
+        if self._win is not None:
+            self._win.suppress_clipboard(0.9)
         text = copy_selection_to_clipboard().strip()
         if not text:
             self._notify("No selected text copied")
@@ -280,37 +302,43 @@ class App:
                 if key != name:
                     self._engines.pop(key, None)
         gc.collect()
+        self._update_menu()
         self._notify(f"Engine: {name}")
 
     def set_voice(self, voice: str) -> None:
         self.config.voices[self.config.engine] = voice
         self._save()
+        self._update_menu()
 
     def set_speed(self, speed: float) -> None:
         self.config.speed = speed
         self._save()
+        self._update_menu()
 
     def toggle_auto(self) -> None:
         self.config.auto_read_on_copy = not self.config.auto_read_on_copy
         self._save()
+        self._update_menu()
         state = "on" if self.config.auto_read_on_copy else "off"
         self._notify(f"Auto-read on copy: {state}")
 
     def toggle_clean_pdf(self) -> None:
         self.config.clean_pdf_text = not self.config.clean_pdf_text
         self._save()
+        self._update_menu()
         state = "on" if self.config.clean_pdf_text else "off"
         self._notify(f"PDF / text cleanup: {state}")
 
     def toggle_notify(self) -> None:
         self.config.notify_on_read = not self.config.notify_on_read
         self._save()
+        self._update_menu()
         state = "on" if self.config.notify_on_read else "off"
         self._notify(f"Read notifications: {state}")
 
     def _set_busy(self, title: str) -> None:
         icon = self._icon
-        if icon is None:
+        if icon is None or self._quitting:
             return
         try:
             icon.title = title[:127]
@@ -322,9 +350,12 @@ class App:
         from readout.models import status_lines
 
         self._model_lines = status_lines(self.home)
-        self._set_busy("ReadOut")
+        self._restore_tray()
 
     def _download_models(self, force: bool = False) -> None:
+        if not self._models_lock.acquire(blocking=False):
+            self._notify("A model download or import is already in progress")
+            return
         from readout.models import ensure_models
 
         def progress(name: str, done: int, total: int) -> None:
@@ -339,21 +370,26 @@ class App:
             get_logger().exception("model download failed")
             self._notify(f"Model download failed: {exc}")
         finally:
+            self._models_lock.release()
             self._refresh_model_status()
 
     def _import_models(self) -> None:
+        if not self._models_lock.acquire(blocking=False):
+            self._notify("A model download or import is already in progress")
+            return
         from readout.models import import_model_folder
 
-        folder = choose_folder("Choose a folder that contains model files")
-        if folder is None:
-            return
         try:
+            folder = choose_folder("Choose a folder that contains model files")
+            if folder is None:
+                return
             copied = import_model_folder(folder, self.home)
             self._notify("Imported " + ", ".join(copied))
         except Exception as exc:
             get_logger().exception("model import failed")
             self._notify(f"Model import failed: {exc}")
         finally:
+            self._models_lock.release()
             self._refresh_model_status()
 
     def _remember_output_dir(self, folder: Path) -> None:
@@ -361,11 +397,14 @@ class App:
         save_config(self.config_path, self.config)
 
     def _start_conversion(self, paths: list[Path], output_parent: Path) -> None:
-        if self._converting:
-            self._notify("A document conversion is already running")
-            return
-        self._converting = True
-        self._convert_cancel = threading.Event()
+        with self._convert_lock:
+            if self._converting:
+                self._notify("A document conversion is already running")
+                return
+            self._converting = True
+            self._convert_cancel = threading.Event()
+        self._set_busy(f"ReadOut · Converting {paths[0].name}...")
+        self._notify(f"Converting {len(paths)} document(s) to MP3...")
         self._async(
             "readout-convert",
             lambda: self._convert_worker(list(paths), output_parent),
@@ -374,27 +413,42 @@ class App:
     def convert_documents(self) -> None:
         from readout.convert import default_output_parent
 
-        chosen = choose_open_documents()
-        if not chosen:
-            return
-        initial = default_output_parent(self.config.convert_output_dir, chosen)
-        folder = choose_output_folder("Choose where to save the MP3 files", initial)
-        if folder is None:
-            return
-        self._remember_output_dir(folder)
-        self._start_conversion(chosen, folder)
+        logger = get_logger()
+        try:
+            chosen = choose_open_documents()
+            if not chosen:
+                logger.info("convert_documents: no files selected")
+                return
+            logger.info("convert_documents: selected %s file(s): %s", len(chosen), [p.name for p in chosen])
+            initial = default_output_parent(self.config.convert_output_dir, chosen)
+            folder = choose_output_folder("Choose where to save the MP3 files", initial)
+            if folder is None:
+                logger.info("convert_documents: folder picker cancelled")
+                return
+            logger.info("convert_documents: output folder=%s", folder)
+            self._remember_output_dir(folder)
+            self._start_conversion(chosen, folder)
+        except Exception as exc:
+            logger.exception("convert_documents failed")
+            self._notify(f"Document conversion failed: {exc}")
 
     def _convert_worker(self, paths: list[Path], output_parent: Path) -> None:
         from readout.convert import convert_document
         from readout.documents import NoExtractableText
         from readout.models import engine_ready
 
+        logger = get_logger()
         try:
             name = self.config.engine
             if not engine_ready(self.home, name):
                 self._notify(f"{name} is not downloaded yet")
                 return
-            engine = self.engine(name)
+            try:
+                engine = self.engine(name)
+            except Exception as exc:
+                logger.exception("could not load %s for conversion", name)
+                self._notify(f"Could not load {name}: {exc}")
+                return
             voice = self.config.voice_for(name)
             for path in paths:
                 if self._convert_cancel.is_set():
@@ -415,15 +469,19 @@ class App:
                         progress=progress,
                         output_parent=output_parent,
                     )
+                    if self._convert_cancel.is_set():
+                        self._notify(f"Conversion cancelled ({len(written)} MP3 file(s) written)")
+                        break
                     self._notify(f"{path.name}: {len(written)} MP3 file(s)")
                 except NoExtractableText as exc:
                     self._notify(f"{path.name}: {exc}")
                 except Exception as exc:
-                    get_logger().exception("conversion failed for %s", path)
+                    logger.exception("conversion failed for %s", path)
                     self._notify(f"{path.name}: {exc}")
         finally:
-            self._converting = False
-            self._on_speaker_state("speaking" if self.speaker.active else "idle")
+            with self._convert_lock:
+                self._converting = False
+            self._restore_tray()
 
     def cancel_conversion(self) -> None:
         self._convert_cancel.set()
@@ -455,7 +513,7 @@ class App:
             self._notify(f"Start with Windows failed: {exc}")
             return
         self._notify("Start with Windows: " + ("on" if enabled else "off"))
-        self._set_busy("ReadOut")
+        self._restore_tray()
 
     def _preload(self) -> None:
         logger = get_logger()
@@ -491,6 +549,7 @@ class App:
         except Exception as exc:
             self.status[self.config.engine] = f"{self.config.engine} failed to load: {exc}"
             logger.exception("engine preload failed")
+        self._update_menu()
 
     def _async(self, name: str, fn) -> None:
         logged_thread(fn, name=name).start()
@@ -509,9 +568,12 @@ class App:
         def item(text, callback, **kwargs):
             return pystray.MenuItem(text, callback, **kwargs)
 
-        def choose(callback, value):
+        def choose(callback, value, *, async_name: str | None = None):
             def activate(icon, _item):
-                callback(value)
+                if async_name:
+                    self._async(async_name, lambda: callback(value))
+                else:
+                    callback(value)
             return activate
 
         def is_value(current, value):
@@ -524,7 +586,7 @@ class App:
             ):
                 yield item(
                     label,
-                    choose(self.set_engine, name),
+                    choose(self.set_engine, name, async_name=f"readout-engine-{name}"),
                     checked=is_value(lambda: self.config.engine, name),
                     radio=True,
                 )
@@ -574,7 +636,7 @@ class App:
             ):
                 yield item(
                     label,
-                    choose(self._set_provider, name),
+                    choose(self._set_provider, name, async_name=f"readout-provider-{name}"),
                     checked=is_value(lambda: self.config.kokoro_provider, name),
                     radio=True,
                 )
@@ -669,7 +731,7 @@ class App:
             enabled=False,
         )
         yield pystray.Menu.SEPARATOR
-        yield item("Quit", lambda icon, _item: self.quit(icon))
+        yield item("Quit", lambda icon, _item: self._async("readout-quit", lambda: self.quit(icon)))
 
     def _set_provider(self, name: str) -> None:
         self.config.kokoro_provider = name
@@ -677,9 +739,13 @@ class App:
         with self._lock:
             self._engines.pop("kokoro", None)
         gc.collect()
+        self._update_menu()
         self._notify(f"Kokoro device preference: {name}. Applies on the next Kokoro load.")
 
     def quit(self, icon) -> None:
+        self._quitting = True
+        self._convert_cancel.set()
+        self._model_cancel.set()
         self.speaker.stop()
         if self._win is not None:
             self._win.close()

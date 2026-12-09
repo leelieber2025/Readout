@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
+import os
+import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -66,9 +70,23 @@ def _clamp_speed(value: object) -> float:
         speed = float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return 1.0
-    if speed < SPEED_MIN or speed > SPEED_MAX:
+    if not math.isfinite(speed) or speed < SPEED_MIN or speed > SPEED_MAX:
         return 1.0
     return speed
+
+
+def _parse_bool(value: object, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "1", "yes", "on"}:
+            return True
+        if lowered in {"false", "0", "no", "off", ""}:
+            return False
+    return default
 
 
 def config_from_dict(data: dict) -> Config:
@@ -95,9 +113,9 @@ def config_from_dict(data: dict) -> Config:
         engine=engine,
         voices=clean_voices,
         speed=_clamp_speed(data.get("speed", 1.0)),
-        auto_read_on_copy=bool(data.get("auto_read_on_copy", False)),
-        clean_pdf_text=bool(data.get("clean_pdf_text", True)),
-        notify_on_read=bool(data.get("notify_on_read", False)),
+        auto_read_on_copy=_parse_bool(data.get("auto_read_on_copy", False), False),
+        clean_pdf_text=_parse_bool(data.get("clean_pdf_text", True), True),
+        notify_on_read=_parse_bool(data.get("notify_on_read", False), False),
         hotkey_read=read_key or DEFAULT_READ_HOTKEY,
         hotkey_selection=selection_key or DEFAULT_SELECTION_HOTKEY,
         hotkey_pause=pause_key or DEFAULT_PAUSE_HOTKEY,
@@ -115,7 +133,7 @@ def load_config(path: Path) -> Config:
         logger.info("wrote default config %s", path)
         return config
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as exc:
         backup = path.with_suffix(".json.bak")
         try:
@@ -135,6 +153,21 @@ def load_config(path: Path) -> Config:
 def save_config(path: Path, config: Config) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(config.to_dict(), indent=2, ensure_ascii=False) + "\n"
-    temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(payload, encoding="utf-8")
-    temporary.replace(path)
+    fd, raw_tmp = tempfile.mkstemp(dir=path.parent, prefix=".config.", suffix=".tmp")
+    temporary = Path(raw_tmp)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        for attempt in range(5):
+            try:
+                os.replace(temporary, path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise

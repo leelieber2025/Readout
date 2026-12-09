@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build ReadOut-1.2.2-win-x64.zip. Models are not included."""
+"""Build ReadOut-1.2.3-win-x64.zip. Models are not included."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ CACHE = ROOT / ".cache"
 WHEELHOUSE = CACHE / "wheelhouse-win"
 WORK = CACHE / "win-stage"
 DIST = ROOT / "dist"
-ZIP_NAME = "ReadOut-1.2.2-win-x64.zip"
+ZIP_NAME = "ReadOut-1.2.3-win-x64.zip"
 
 PACKAGES = [
     "numpy>=2.0.2,<3",
@@ -56,9 +56,16 @@ def _download(url: str, dest: Path) -> None:
         print(f"keep {dest.name}")
         return
     print(f"get {url}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".tmp")
     request = urllib.request.Request(url, headers={"User-Agent": "ReadOut-build"})
-    with urllib.request.urlopen(request, timeout=180) as response, dest.open("wb") as out:
-        shutil.copyfileobj(response, out, length=1024 * 1024)
+    try:
+        with urllib.request.urlopen(request, timeout=180) as response, tmp.open("wb") as out:
+            shutil.copyfileobj(response, out, length=1024 * 1024)
+        os.replace(tmp, dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def embed_python() -> Path:
@@ -71,24 +78,33 @@ def embed_python() -> Path:
     return dest
 
 
+def _packages_stamp() -> str:
+    return hashlib.sha256("\n".join(PACKAGES).encode("utf-8")).hexdigest()
+
+
+def _prune_wheels() -> None:
+    for wheel in list(WHEELHOUSE.glob("*.whl")):
+        lowered = wheel.name.lower()
+        if lowered.startswith("onnxruntime-") and "directml" not in lowered:
+            print("drop", wheel.name)
+            wheel.unlink()
+        elif lowered.startswith("python_xlib-"):
+            print("drop", wheel.name)
+            wheel.unlink()
+
+
 def download_wheels() -> list[Path]:
     WHEELHOUSE.mkdir(parents=True, exist_ok=True)
-    have = {wheel.name.lower() for wheel in WHEELHOUSE.glob("*.whl")}
-    needed = (
-        "ptts-",
-        "onnxruntime_directml-",
-        "lameenc-",
-        "pypdfium2-",
-        "six-",
-        "cloudpickle-",
-        "truststore-",
-        "certifi-",
-        "onnx-",
-        "ml_dtypes-",
-    )
-    if have and all(any(name.startswith(prefix) for name in have) for prefix in needed):
-        print("reuse wheelhouse")
-        return sorted(WHEELHOUSE.glob("*.whl"))
+    stamp_file = WHEELHOUSE / ".packages.sha256"
+    expected_stamp = _packages_stamp()
+    if stamp_file.is_file() and stamp_file.read_text(encoding="ascii").strip() == expected_stamp:
+        _prune_wheels()
+        wheels = sorted(WHEELHOUSE.glob("*.whl"))
+        if wheels:
+            print("reuse wheelhouse")
+            return wheels
+    for old in WHEELHOUSE.glob("*.whl"):
+        old.unlink()
     _run(
         [
             sys.executable,
@@ -107,14 +123,8 @@ def download_wheels() -> list[Path]:
             *PACKAGES,
         ]
     )
-    for wheel in list(WHEELHOUSE.glob("*.whl")):
-        lowered = wheel.name.lower()
-        if lowered.startswith("onnxruntime-") and "directml" not in lowered:
-            print("drop", wheel.name)
-            wheel.unlink()
-        elif lowered.startswith("python_xlib-"):
-            print("drop", wheel.name)
-            wheel.unlink()
+    _prune_wheels()
+    stamp_file.write_text(expected_stamp + "\n", encoding="ascii")
     wheels = sorted(WHEELHOUSE.glob("*.whl"))
     names = [wheel.name.lower() for wheel in wheels]
     for prefix in (
@@ -168,7 +178,6 @@ def stage(embed_zip: Path, wheels: list[Path]) -> None:
     for wheel in wheels:
         print("install", wheel.name)
         install_wheel(wheel, site)
-    _run([sys.executable, "-m", "pip", "install", "--upgrade", "packaging"])
     _run([sys.executable, str(ROOT / "build" / "check_bundle.py"), str(site)])
     ignore = shutil.ignore_patterns("__pycache__", "*.pyc")
     shutil.copytree(ROOT / "src" / "readout", WORK / "app" / "readout", ignore=ignore)

@@ -14,9 +14,8 @@ def choose_providers(available: list[str], preference: str = "auto") -> list[str
     """
     have = list(available)
     preference = (preference or "auto").lower()
-    if preference == "cpu" or CPU not in have and DIRECTML not in have:
-        return [CPU] if CPU in have or not have else [CPU]
-
+    if preference == "cpu":
+        return [CPU]
     if preference in {"auto", "directml", "gpu"} and DIRECTML in have:
         chosen = [DIRECTML]
         if CPU in have:

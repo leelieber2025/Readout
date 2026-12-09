@@ -67,7 +67,9 @@ def kokoro_voice_catalog(available: set[str] | None = None) -> list[VoiceInfo]:
                 "bf_": "British female",
                 "bm_": "British male",
             }[voice_id[:3]]
-            voices.append(VoiceInfo(id=voice_id, label=voice_id, group=group))
+            voices.append(
+                VoiceInfo(id=voice_id, label=voice_id, group=group, locale=kokoro_lang(voice_id))
+            )
     return voices
 
 

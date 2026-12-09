@@ -38,7 +38,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _text_from_args(args) -> str:
     if args.text_file:
-        return Path(args.text_file).read_text(encoding="utf-8")
+        from readout.encoding import decode_text
+
+        return decode_text(Path(args.text_file).read_bytes())
     return args.text or ""
 
 
@@ -46,11 +48,13 @@ def _convert_cli(files: list[str], out: str | None, interactive: bool) -> int:
     from readout.config import save_config
     from readout.convert import convert_document, default_output_parent
     from readout.documents import NoExtractableText
+    from readout.logutil import get_logger
     from readout.models import engine_ready, ensure_models
 
     home = detect_home(None)
     enable_offline_runtime(home)
     setup_logging(home)
+    logger = get_logger()
     config = load_config(home / "config.json")
     sources = [Path(item) for item in files]
     if interactive:
@@ -62,20 +66,23 @@ def _convert_cli(files: list[str], out: str | None, interactive: bool) -> int:
         initial = default_output_parent(config.convert_output_dir, sources)
         picked = choose_output_folder("Choose where to save the MP3 files", initial)
         if picked is None:
+            logger.info("interactive conversion cancelled at folder picker")
             return 0
-        parent = picked
+        parent = picked.resolve()
+        config.convert_output_dir = str(parent)
+        save_config(home / "config.json", config)
     elif out:
         parent = Path(out)
         parent.mkdir(parents=True, exist_ok=True)
     else:
         parent = default_output_parent(config.convert_output_dir, sources)
-    config.convert_output_dir = str(parent)
-    save_config(home / "config.json", config)
     try:
         ensure_models(home)
     except Exception as exc:
+        logger.warning("ensure_models during convert: %s", exc)
         print(exc, file=sys.stderr)
         if not engine_ready(home, config.engine):
+            logger.error("engine %s is not ready for conversion", config.engine)
             return 1
     engine = open_engine(home, config.engine, config.kokoro_provider)
     voice = config.voice_for(config.engine)
@@ -94,9 +101,11 @@ def _convert_cli(files: list[str], out: str | None, interactive: bool) -> int:
             for item in written:
                 print(item)
         except NoExtractableText as exc:
+            logger.warning("conversion skipped (%s): %s", path.name, exc)
             print(f"{path.name}: {exc}", file=sys.stderr)
             code = 1
         except Exception as exc:
+            logger.exception("conversion failed for %s", path)
             print(f"{path.name}: {exc}", file=sys.stderr)
             code = 1
     return code
@@ -204,12 +213,13 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 done.set()
 
-    speaker = Speaker(player_factory=_Finish)
+    def _on_state(state: str) -> None:
+        if state == "idle":
+            done.set()
+
+    speaker = Speaker(player_factory=_Finish, on_state_change=_on_state)
     speaker.start(text, engine, voice, speed, clean_pdf=clean_pdf)
-    if not done.wait(timeout=180):
-        speaker.stop()
-        print("timed out waiting for playback", file=sys.stderr)
-        return 1
+    done.wait()
     speaker.stop()
     if speaker.last_error:
         print(speaker.last_error, file=sys.stderr)

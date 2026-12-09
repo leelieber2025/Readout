@@ -26,6 +26,7 @@ class Speaker:
         self._player_factory = player_factory
         self._on_state_change = on_state_change
         self._lock = threading.Lock()
+        self._op_lock = threading.Lock()
         self._stop = threading.Event()
         self._unpaused = threading.Event()
         self._unpaused.set()
@@ -53,34 +54,35 @@ class Speaker:
         *,
         clean_pdf: bool = True,
     ) -> None:
-        self.stop()
-        stop = threading.Event()
-        unpaused = threading.Event()
-        unpaused.set()
-        audio_q: queue.Queue[AudioChunk | object] = queue.Queue(maxsize=4)
-        with self._lock:
-            self._generation += 1
-            generation = self._generation
-            self._stop = stop
-            self._unpaused = unpaused
-            self.active = True
-            self.paused = False
-            self.last_error = None
-        producer = logged_thread(
-            self._produce,
-            name="readout-synth",
-            args=(text, engine, voice, speed, clean_pdf, stop, unpaused, audio_q, generation),
-        )
-        consumer = logged_thread(
-            self._consume,
-            name="readout-play",
-            args=(stop, unpaused, audio_q, generation),
-        )
-        with self._lock:
-            self._threads = [producer, consumer]
-        self._emit_state("speaking")
-        producer.start()
-        consumer.start()
+        with self._op_lock:
+            self._stop_locked()
+            stop = threading.Event()
+            unpaused = threading.Event()
+            unpaused.set()
+            audio_q: queue.Queue[AudioChunk | object] = queue.Queue(maxsize=4)
+            with self._lock:
+                self._generation += 1
+                generation = self._generation
+                self._stop = stop
+                self._unpaused = unpaused
+                self.active = True
+                self.paused = False
+                self.last_error = None
+            producer = logged_thread(
+                self._produce,
+                name="readout-synth",
+                args=(text, engine, voice, speed, clean_pdf, stop, unpaused, audio_q, generation),
+            )
+            consumer = logged_thread(
+                self._consume,
+                name="readout-play",
+                args=(stop, unpaused, audio_q, generation),
+            )
+            with self._lock:
+                self._threads = [producer, consumer]
+            self._emit_state("speaking")
+            producer.start()
+            consumer.start()
 
     def pause(self) -> bool:
         with self._lock:
@@ -118,18 +120,19 @@ class Speaker:
                 return None
             should_resume = self.paused
         if should_resume:
-            self.resume()
-            return "speaking"
-        self.pause()
-        return "paused"
+            return "speaking" if self.resume() else None
+        return "paused" if self.pause() else None
 
     def stop(self) -> None:
+        with self._op_lock:
+            self._stop_locked()
+
+    def _stop_locked(self) -> None:
         with self._lock:
             stop = self._stop
             unpaused = self._unpaused
             player = self._player
             threads = list(self._threads)
-            was_active = self.active
             self.paused = False
         stop.set()
         unpaused.set()
@@ -142,7 +145,14 @@ class Speaker:
         for thread in threads:
             if thread is not current and thread.is_alive():
                 thread.join(timeout=8)
-        if was_active:
+        emit_idle = False
+        with self._lock:
+            if self.active:
+                self.active = False
+                self.paused = False
+                self._player = None
+                emit_idle = True
+        if emit_idle:
             self._emit_state("idle")
 
     def _put_chunk(
@@ -215,10 +225,18 @@ class Speaker:
         player = self._player_factory() if self._player_factory else _default_player()
         with self._lock:
             if self._generation != generation:
-                return
-            self._player = player
-            if self.paused:
-                player.pause()
+                stale = True
+            else:
+                stale = False
+                self._player = player
+                if self.paused:
+                    player.pause()
+        if stale:
+            try:
+                player.close()
+            except Exception:
+                logger.exception("stale player close failed")
+            return
         try:
             while not stop.is_set():
                 try:

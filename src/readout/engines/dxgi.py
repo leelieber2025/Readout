@@ -47,7 +47,7 @@ def _dxgi_adapters() -> list[dict]:
         while True:
             adapter = ctypes.c_void_p()
             hr = enum_adapters(factory, index, ctypes.byref(adapter))
-            if hr == 0x887A0002:  # DXGI_ERROR_NOT_FOUND
+            if (hr & 0xFFFFFFFF) == 0x887A0002:  # DXGI_ERROR_NOT_FOUND
                 break
             if hr < 0:
                 break
@@ -102,8 +102,11 @@ def _factory_guid():
 
 
 def _create_factory(dxgi):
+    create = dxgi.CreateDXGIFactory1
+    create.argtypes = [ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)]
+    create.restype = ctypes.c_long
     factory = ctypes.c_void_p()
-    hr = dxgi.CreateDXGIFactory1(ctypes.byref(_factory_guid()), ctypes.byref(factory))
+    hr = create(ctypes.byref(_factory_guid()), ctypes.byref(factory))
     if hr < 0 or not factory:
         raise OSError(f"CreateDXGIFactory1 failed: {hr:#x}")
     return factory

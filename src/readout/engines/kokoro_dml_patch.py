@@ -30,6 +30,19 @@ def patch_kokoro_for_dml(model_bytes: bytes) -> bytes:
     new_nodes, new_inits = [], []
     replaced = 0
     shared = {}
+    used_prefixes: set[str] = set()
+
+    def _collect_inputs(graph, out: set[str]) -> None:
+        for output in graph.output:
+            out.add(output.name)
+        for node in graph.node:
+            out.update(node.input)
+            for attr in node.attribute:
+                if attr.type == onnx.AttributeProto.GRAPH and attr.g is not None:
+                    _collect_inputs(attr.g, out)
+                elif attr.type == onnx.AttributeProto.GRAPHS:
+                    for sub in attr.graphs:
+                        _collect_inputs(sub, out)
 
     def const(name, arr):
         if name not in shared:
@@ -45,7 +58,10 @@ def patch_kokoro_for_dml(model_bytes: bytes) -> bytes:
               and a.get("kernel_shape") == [3] and a.get("strides") == [2]
               and a.get("pads") == [1, 1] and a.get("output_padding") == [1]
               and a.get("dilations", [1]) == [1]
-              and len(node.input) >= 2 and node.input[1] in inits)
+              and a.get("output_shape") is None
+              and a.get("auto_pad", b"NOTSET") in (b"NOTSET", "NOTSET")
+              and len(node.input) >= 2 and node.input[1] in inits
+              and (len(node.input) < 3 or not node.input[2] or node.input[2] in inits))
         if ok:
             W = numpy_helper.to_array(inits[node.input[1]])  # [C,1,3]
             C = W.shape[0]
@@ -55,6 +71,9 @@ def patch_kokoro_for_dml(model_bytes: bytes) -> bytes:
             continue
         replaced += 1
         p = node.name.replace("/", "_").strip("_") + "_dml"
+        if p in used_prefixes or p == "_dml":
+            p = f"{p}_{replaced}"
+        used_prefixes.add(p)
         x, y = node.input[0], node.output[0]
         dt = W.dtype
         w0 = const(p + "_w0", W[:, 0, 0].reshape(1, C, 1))
@@ -91,7 +110,8 @@ def patch_kokoro_for_dml(model_bytes: bytes) -> bytes:
     g.node.extend(new_nodes)
     g.initializer.extend(new_inits)
     # drop now-unused ConvTranspose weights
-    used = {i for n in g.node for i in n.input}
+    used: set[str] = set()
+    _collect_inputs(g, used)
     keep = [t for t in g.initializer if t.name in used]
     del g.initializer[:]
     g.initializer.extend(keep)

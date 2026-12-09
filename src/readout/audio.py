@@ -10,6 +10,7 @@ import numpy as np
 
 def float_to_int16(samples: np.ndarray) -> bytes:
     audio = np.asarray(samples, dtype=np.float32).reshape(-1)
+    audio = np.nan_to_num(audio, nan=0.0, posinf=1.0, neginf=-1.0)
     audio = np.clip(audio, -1.0, 1.0)
     return (audio * 32767.0).astype(np.int16).tobytes()
 
