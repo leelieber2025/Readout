@@ -1,5 +1,7 @@
 # ReadOut
 
+1.2.2: Kokoro DirectML loads a patched `kokoro-v1.0-dml.onnx` so the depthwise ConvTranspose nodes run on the GPU; CPU still uses the original file and remains the fallback.
+
 ReadOut was formerly KoloRead. A `config.json` from a KoloRead folder still loads if you copy it next to `ReadOut.exe` (same settings schema). The log file is now `readout.log`.
 
 A portable Windows 10/11 (64-bit) app that reads English text aloud. Copy text anywhere, press **Ctrl+Alt+R**, and it speaks. **Ctrl+Alt+X** reads the current selection, **Ctrl+Alt+P** pauses or resumes, and **Ctrl+Alt+S** stops.

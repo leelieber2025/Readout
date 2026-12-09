@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build ReadOut-1.2.1-win-x64.zip. Models are not included."""
+"""Build ReadOut-1.2.2-win-x64.zip. Models are not included."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ CACHE = ROOT / ".cache"
 WHEELHOUSE = CACHE / "wheelhouse-win"
 WORK = CACHE / "win-stage"
 DIST = ROOT / "dist"
-ZIP_NAME = "ReadOut-1.2.1-win-x64.zip"
+ZIP_NAME = "ReadOut-1.2.2-win-x64.zip"
 
 PACKAGES = [
     "numpy>=2.0.2,<3",
@@ -33,6 +33,8 @@ PACKAGES = [
     "lameenc",
     "truststore",
     "certifi",
+    "onnx==1.23.2",
+    "ml_dtypes==0.7.0",
 ]
 
 
@@ -81,6 +83,8 @@ def download_wheels() -> list[Path]:
         "cloudpickle-",
         "truststore-",
         "certifi-",
+        "onnx-",
+        "ml_dtypes-",
     )
     if have and all(any(name.startswith(prefix) for name in have) for prefix in needed):
         print("reuse wheelhouse")
@@ -113,7 +117,17 @@ def download_wheels() -> list[Path]:
             wheel.unlink()
     wheels = sorted(WHEELHOUSE.glob("*.whl"))
     names = [wheel.name.lower() for wheel in wheels]
-    for prefix in ("six-", "cloudpickle-", "lameenc-", "pypdfium2-", "python_docx-", "truststore-", "certifi-"):
+    for prefix in (
+        "six-",
+        "cloudpickle-",
+        "lameenc-",
+        "pypdfium2-",
+        "python_docx-",
+        "truststore-",
+        "certifi-",
+        "onnx-",
+        "ml_dtypes-",
+    ):
         if not any(name.startswith(prefix) for name in names):
             raise SystemExit(f"missing wheel {prefix}* in {names}")
     return wheels
