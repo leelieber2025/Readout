@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "engine": "phonon",
+  "voices": {
+    "phonon": "Easton",
+    "kokoro": "af_heart"
+  },
+  "speed": 0.9,
+  "auto_read_on_copy": false,
+  "clean_pdf_text": true,
+  "notify_on_read": false,
+  "hotkey_read": "ctrl+alt+r",
+  "hotkey_selection": "ctrl+alt+x",
+  "hotkey_pause": "ctrl+alt+p",
+  "hotkey_stop": "ctrl+alt+s",
+  "kokoro_provider": "directml",
+  "convert_output_dir": ""
+}
