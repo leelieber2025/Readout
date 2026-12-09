@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 from pathlib import Path
 from typing import Callable, Iterator
 
 import numpy as np
 
 from readout.engines.base import AudioChunk, VoiceInfo
+from readout.engines.dxgi import choose_dml_device_id
 from readout.engines.kokoro_voices import kokoro_lang, kokoro_voice_catalog
 from readout.engines.providers import CPU, DIRECTML, provider_label
+from readout.fetch import sha256_file
 from readout.logutil import get_logger
+
+# Patched graph of the pinned kokoro-v1.0.onnx. Regenerated when the hash differs.
+DML_MODEL_NAME = "kokoro-v1.0-dml.onnx"
+DML_MODEL_SHA256 = "5d1256e453e44af58b050347db92c7e0284835d8486590ef363b14198890d464"
+DML_MODEL_SIZE = 325_510_548
 
 # One short utterance. ConvTranspose on some DirectML drivers (observed on a
 # Quadro P1000) accepts the session and then fails the first run.
@@ -33,6 +42,38 @@ def load_attempts(preference: str, available: list[str]) -> list[tuple[list[str]
     if CPU in available:
         directml.append(CPU)
     return [(directml, False), (directml, True), (cpu, False)]
+
+
+def dml_model_path(original: Path) -> Path:
+    return Path(original).with_name(DML_MODEL_NAME)
+
+
+def _patched_ok(path: Path) -> bool:
+    return path.is_file() and path.stat().st_size == DML_MODEL_SIZE and sha256_file(path) == DML_MODEL_SHA256
+
+
+def ensure_dml_model(original: Path) -> Path:
+    """Write ``kokoro-v1.0-dml.onnx`` next to the original. CPU keeps the original file."""
+    original = Path(original)
+    dest = dml_model_path(original)
+    if _patched_ok(dest):
+        return dest
+    logger = get_logger()
+    logger.info("patching %s for DirectML", original.name)
+    from readout.engines.kokoro_dml_patch import patch_kokoro_for_dml
+
+    patched = patch_kokoro_for_dml(original.read_bytes())
+    digest = hashlib.sha256(patched).hexdigest()
+    if digest != DML_MODEL_SHA256 or len(patched) != DML_MODEL_SIZE:
+        raise RuntimeError(
+            f"patched Kokoro is {len(patched)} bytes sha256 {digest}, expected {DML_MODEL_SIZE} {DML_MODEL_SHA256}"
+        )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    temporary = dest.with_name(dest.name + ".tmp")
+    temporary.write_bytes(patched)
+    os.replace(temporary, dest)
+    logger.info("wrote %s (%s bytes)", dest.name, len(patched))
+    return dest
 
 
 def run_load_attempts(
@@ -86,7 +127,7 @@ class KokoroEngine:
         self._available: list[str] = []
         self._fallback_reason = ""
 
-    def _session(self, providers: list[str], disable_fusion: bool):
+    def _session(self, providers: list[str], disable_fusion: bool, model_path: Path, device_id: int | None):
         import onnxruntime as ort
 
         options = ort.SessionOptions()
@@ -96,18 +137,31 @@ class KokoroEngine:
             # rejected the fused ConvTranspose in this graph (0x80070057).
             options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
             options.add_session_config_entry("session.disable_prepacking", "1")
+        ort_providers: list = []
+        for name in providers:
+            if name == DIRECTML and device_id is not None:
+                ort_providers.append((DIRECTML, {"device_id": str(device_id)}))
+            else:
+                ort_providers.append(name)
         return ort.InferenceSession(
-            str(self.model_path),
+            str(model_path),
             sess_options=options,
-            providers=providers,
+            providers=ort_providers,
         )
 
-    def _install(self, providers: list[str], disable_fusion: bool) -> None:
+    def _install(
+        self,
+        providers: list[str],
+        disable_fusion: bool,
+        model_path: Path | None = None,
+        device_id: int | None = None,
+    ) -> None:
         from kokoro_onnx import Kokoro
 
-        session = self._session(providers, disable_fusion)
+        path = Path(model_path) if model_path is not None else self.model_path
+        session = self._session(providers, disable_fusion, path, device_id)
         # Kokoro.from_session reads this private attribute to validate the file.
-        session._model_path = str(self.model_path)
+        session._model_path = str(path)
         self._kokoro = Kokoro.from_session(session, str(self.voices_path))
         active = list(session.get_providers())
         self._active = provider_label(active)
@@ -144,27 +198,44 @@ class KokoroEngine:
         if not self.voices_path.is_file():
             raise FileNotFoundError(f"Kokoro voices missing: {self.voices_path}")
         self._available = list(ort.get_available_providers())
-        attempts = load_attempts(self.preference, self._available)
         logger.info(
-            "Kokoro ONNX available=%s preference=%s attempts=%s",
+            "Kokoro ONNX available=%s preference=%s",
             self._available,
             self.preference,
-            attempts,
         )
-
-        def install(providers: list[str], disable_fusion: bool) -> None:
-            self._kokoro = None
-            self._install(providers, disable_fusion)
-
-        providers, disable_fusion, errors = run_load_attempts(attempts, install, self._warmup)
-        if providers[0] == CPU and DIRECTML in self._available and self.preference != "cpu":
+        if self.preference != "cpu" and DIRECTML in self._available:
+            chosen = choose_dml_device_id()
+            device_ids = [chosen] if chosen == 0 else [chosen, 0]
+            errors: list[BaseException] = []
+            for device_id in device_ids:
+                try:
+                    patched = ensure_dml_model(self.model_path)
+                    providers = [DIRECTML]
+                    if CPU in self._available:
+                        providers.append(CPU)
+                    self._kokoro = None
+                    self._install(providers, False, patched, device_id)
+                    self._warmup()
+                    logger.info(
+                        "Kokoro ready provider=%s (%s) device_id=%s voices=%s",
+                        self._active,
+                        self._detail,
+                        device_id,
+                        len(self._kokoro.get_voices()),
+                    )
+                    return self._kokoro
+                except Exception as exc:
+                    errors.append(exc)
+                    self._kokoro = None
+                    logger.warning("Kokoro DirectML device_id=%s failed: %s", device_id, exc)
             self._fallback_reason = str(errors[-1]) if errors else "DirectML warm-up failed"
             logger.warning("Kokoro is on CPU because DirectML could not synthesize: %s", self._fallback_reason)
+        self._install([CPU], False, self.model_path, None)
+        self._warmup()
         logger.info(
-            "Kokoro ready provider=%s (%s) fusion_disabled=%s voices=%s",
+            "Kokoro ready provider=%s (%s) voices=%s",
             self._active,
             self._detail,
-            disable_fusion,
             len(self._kokoro.get_voices()),
         )
         return self._kokoro

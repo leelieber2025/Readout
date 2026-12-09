@@ -152,10 +152,14 @@ def check_site(site: Path) -> None:
         "onnxruntime/capi/DirectML.dll",
         "truststore/__init__.py",
         "certifi/cacert.pem",
+        "onnx/__init__.py",
+        "ml_dtypes/__init__.py",
     ]
     absent = [item for item in required if not (site / item).is_file()]
     if not list(site.glob("ptts/_ptts*.pyd")):
         absent.append("ptts/_ptts*.pyd")
+    if not list(site.glob("onnx/*.pyd")):
+        absent.append("onnx pyd")
     if not list(site.glob("lameenc*.pyd")) and not (site / "lameenc" / "__init__.py").is_file():
         absent.append("lameenc")
     if not list(site.glob("pypdfium2/*.dll")) and not list(site.glob("pypdfium2*/**/*.dll")):

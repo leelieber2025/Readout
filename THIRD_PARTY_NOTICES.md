@@ -18,6 +18,7 @@ ReadOut's own source is under the Apache License 2.0 (see `LICENSE`). The portab
 | `ptts` 0.8.1 (Phonon inference, Rust extension) | MIT OR Apache-2.0, as stated on the Phonon model card. Repository: https://github.com/gradium-ai/xn-ptts |
 | `kokoro-onnx` 0.6.1 | MIT. Repository: https://github.com/thewh1teagle/kokoro-onnx |
 | `onnxruntime-directml` 1.24.4 | MIT |
+| `onnx` 1.23.2 and `ml_dtypes` 0.7.0 | Apache-2.0. Used only to rewrite the three DirectML-incompatible Kokoro ConvTranspose nodes into an equivalent graph. |
 | `numpy`, `pillow`, `pystray`, `attrs`, `joblib`, `typing-extensions` | Their own licenses, shipped inside each wheel's dist-info |
 | `phonemizer` 3.6.0 | GPL-3.0-or-later. Used only to turn Kokoro text into phonemes. Source: https://github.com/bootphon/phonemizer |
 | espeak-ng shared library and data inside `espeakng-loader` 0.2.4 | GPL-3.0-or-later. Source: https://github.com/espeak-ng/espeak-ng |
