@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import shutil
+import tempfile
 import threading
 from pathlib import Path
 
@@ -15,6 +19,7 @@ from readout.logutil import get_logger
 from readout.mp3encode import write_mp3, write_mp3_stream
 
 _UNSAFE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_MANIFEST_NAME = ".readout-manifest.json"
 _WINDOWS_RESERVED = {
     "CON",
     "PRN",
@@ -46,37 +51,80 @@ def output_dir_for(source: Path, parent: Path | None = None) -> Path:
     return base / f"{stem} (audio)"
 
 
+def _source_key(source: Path) -> str:
+    try:
+        resolved = source.resolve()
+    except OSError:
+        resolved = source
+    return os.path.normpath(str(resolved)).replace("\\", "/").casefold()
+
+
+def _read_manifest(folder: Path) -> dict | None:
+    manifest_path = folder / _MANIFEST_NAME
+    if not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_manifest(folder: Path, source: Path, files: list[str]) -> None:
+    payload = json.dumps({"source": _source_key(source), "files": list(files)}, indent=2) + "\n"
+    fd, raw_tmp = tempfile.mkstemp(dir=folder, prefix=".manifest.", suffix=".tmp")
+    tmp = Path(raw_tmp)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, folder / _MANIFEST_NAME)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _dir_available_for(candidate: Path, source_key: str, used: set[str]) -> bool:
+    key = str(candidate).casefold()
+    if key in used:
+        return False
+    if not candidate.exists():
+        return True
+    manifest = _read_manifest(candidate)
+    if manifest is None:
+        return False
+    return str(manifest.get("source") or "").casefold() == source_key
+
+
 def plan_output_dirs(sources: list[Path], parent: Path | None = None) -> dict[Path, Path]:
-    """Assign collision-free output directories for a batch of source documents."""
+    """Assign collision-free, order-independent output directories across batches."""
     assigned: dict[Path, Path] = {}
     used: set[str] = set()
-    for source in sources:
+    # Sort by normalized source key so directory assignment is independent of input order.
+    ordered = sorted(sources, key=lambda p: (_source_key(p), str(p)))
+    for source in ordered:
         base = Path(parent) if parent is not None else source.parent
         stem = safe_title(source.stem)
-        candidate = base / f"{stem} (audio)"
-        key = str(candidate).casefold()
-        if key in used:
-            ext = source.suffix.lstrip(".").lower()
-            if ext:
-                alt = base / f"{stem} ({ext}) (audio)"
-                if str(alt).casefold() not in used:
-                    candidate = alt
-                    key = str(candidate).casefold()
+        skey = _source_key(source)
+        candidates: list[Path] = [base / f"{stem} (audio)"]
+        ext = source.suffix.lstrip(".").lower()
+        if ext:
+            candidates.append(base / f"{stem} ({ext}) (audio)")
+        chosen: Path | None = None
+        for cand in candidates:
+            if _dir_available_for(cand, skey, used):
+                chosen = cand
+                break
         counter = 2
-        while key in used:
-            candidate = base / f"{stem} (audio) ({counter})"
-            key = str(candidate).casefold()
+        while chosen is None:
+            cand = base / f"{stem} (audio) ({counter})"
+            if _dir_available_for(cand, skey, used):
+                chosen = cand
             counter += 1
-        used.add(key)
-        assigned[source] = candidate
-    return assigned
-
-
-def _clear_stale_outputs(folder: Path) -> None:
-    """Remove MP3s and playlist from a previous conversion in ``folder``."""
-    for old in folder.glob("*.mp3"):
-        old.unlink(missing_ok=True)
-    (folder / "playlist.m3u8").unlink(missing_ok=True)
+        used.add(str(chosen).casefold())
+        assigned[source] = chosen
+    return {source: assigned[source] for source in sources}
 
 
 def default_output_parent(saved: str | None, sources: list[Path]) -> Path:
@@ -131,6 +179,25 @@ def chapter_path(folder: Path, index: int, title: str, total: int = 0) -> Path:
     return folder / f"{index:0{width}d} - {safe_title(title)}.mp3"
 
 
+def _commit_staged_outputs(stage: Path, folder: Path, source: Path, staged_files: list[Path]) -> list[Path]:
+    folder.mkdir(parents=True, exist_ok=True)
+    old_manifest = _read_manifest(folder)
+    old_files = set(old_manifest.get("files") or []) if old_manifest else set()
+    new_names = {item.name for item in staged_files}
+    final_mp3s: list[Path] = []
+    for staged in staged_files:
+        dest = folder / staged.name
+        os.replace(staged, dest)
+        if dest.suffix.lower() == ".mp3":
+            final_mp3s.append(dest)
+    for stale_name in old_files - new_names:
+        stale_path = folder / stale_name
+        if stale_path.parent == folder:
+            stale_path.unlink(missing_ok=True)
+    _write_manifest(folder, source, [item.name for item in staged_files])
+    return final_mp3s
+
+
 def convert_document(
     path: Path,
     engine,
@@ -147,64 +214,80 @@ def convert_document(
 ) -> list[Path]:
     """Synthesize ``path`` into MP3 file(s) under ``output_parent`` (or ``output_dir``)."""
     logger = get_logger()
+    if cancel is not None and cancel.is_set():
+        logger.info("conversion cancelled before start: %s", path.name)
+        return []
     chapters = chapters_from_path(path, clean_pdf=clean_pdf)
     chapters = [chapter for chapter in chapters if chapter.text.strip()]
     if not chapters:
         raise NoExtractableText("no extractable text (OCR not supported)")
     if max_chars is None:
         max_chars = 480 if getattr(engine, "id", "") == "kokoro" else 320
-    folder = Path(output_dir) if output_dir is not None else output_dir_for(path, output_parent)
-    folder.mkdir(parents=True, exist_ok=True)
-    _clear_stale_outputs(folder)
+    folder = (
+        Path(output_dir)
+        if output_dir is not None
+        else plan_output_dirs([path], output_parent)[path]
+    )
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(dir=folder.parent, prefix=f".{folder.name}.tmp."))
     total = len(chapters)
-    if merge:
-        destination = folder / f"{safe_title(path.stem)}.mp3"
-        try:
-            wrote = write_mp3_stream(
-                destination,
-                _iter_merged_chunks(
-                    path, chapters, engine, voice, speed, cancel, progress, max_chars
-                ),
-                title=path.stem,
-                album=path.stem,
-                track=1,
-                total=1,
-            )
-        except _ConversionCancelled:
-            logger.info("conversion cancelled mid-book: %s", path.name)
-            return []
-        if not wrote:
-            return []
-        logger.info("wrote merged %s", destination)
-        return [destination]
+    try:
+        if merge:
+            staged_dest = stage / f"{safe_title(path.stem)}.mp3"
+            try:
+                wrote = write_mp3_stream(
+                    staged_dest,
+                    _iter_merged_chunks(
+                        path, chapters, engine, voice, speed, cancel, progress, max_chars
+                    ),
+                    title=path.stem,
+                    album=path.stem,
+                    track=1,
+                    total=1,
+                )
+            except _ConversionCancelled:
+                logger.info("conversion cancelled mid-book: %s", path.name)
+                return []
+            if not wrote or (cancel is not None and cancel.is_set()):
+                return []
+            committed = _commit_staged_outputs(stage, folder, path, [staged_dest])
+            logger.info("wrote merged %s", committed[0])
+            return committed
 
-    written: list[Path] = []
-    for index, chapter in enumerate(chapters, start=1):
-        if cancel is not None and cancel.is_set():
-            logger.info("conversion cancelled: %s", path.name)
-            break
-        if progress:
-            progress(path.name, index, total, chapter.title)
-        destination = chapter_path(folder, index, chapter.title, total=total)
-        try:
-            wrote = write_mp3_stream(
-                destination,
-                _iter_chapter_chunks(engine, chapter, voice, speed, cancel, max_chars=max_chars),
-                title=chapter.title,
-                album=path.stem,
-                track=index,
-                total=total,
-            )
-        except _ConversionCancelled:
-            logger.info("conversion cancelled mid-chapter: %s", path.name)
-            break
-        if not wrote:
-            continue
-        written.append(destination)
-        logger.info("wrote %s", destination)
-    if len(written) > 1 and (cancel is None or not cancel.is_set()):
-        _write_playlist(folder, written)
-    return written
+        staged_mp3s: list[Path] = []
+        for index, chapter in enumerate(chapters, start=1):
+            if cancel is not None and cancel.is_set():
+                logger.info("conversion cancelled: %s", path.name)
+                return []
+            if progress:
+                progress(path.name, index, total, chapter.title)
+            destination = chapter_path(stage, index, chapter.title, total=total)
+            try:
+                wrote = write_mp3_stream(
+                    destination,
+                    _iter_chapter_chunks(engine, chapter, voice, speed, cancel, max_chars=max_chars),
+                    title=chapter.title,
+                    album=path.stem,
+                    track=index,
+                    total=total,
+                )
+            except _ConversionCancelled:
+                logger.info("conversion cancelled mid-chapter: %s", path.name)
+                return []
+            if not wrote:
+                continue
+            staged_mp3s.append(destination)
+        if not staged_mp3s or (cancel is not None and cancel.is_set()):
+            return []
+        staged_all = list(staged_mp3s)
+        if len(staged_mp3s) > 1:
+            staged_all.append(_write_playlist(stage, staged_mp3s))
+        committed = _commit_staged_outputs(stage, folder, path, staged_all)
+        for item in committed:
+            logger.info("wrote %s", item)
+        return committed
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
 
 
 def _write_playlist(folder: Path, files: list[Path]) -> Path:

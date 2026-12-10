@@ -236,6 +236,37 @@ def chapters_from_path(path: Path, *, clean_pdf: bool = True) -> list[Chapter]:
     raise ValueError(f"unsupported document type: {path.suffix}")
 
 
+def _extract_docx_table_rows(table, document) -> list[str]:
+    from docx.oxml.table import CT_Tbl
+    from docx.oxml.text.paragraph import CT_P
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
+    lines: list[str] = []
+    for row in table.rows:
+        seen: set[int] = set()
+        cells: list[str] = []
+        for cell in row.cells:
+            ident = id(cell._tc)
+            if ident in seen:
+                continue
+            seen.add(ident)
+            parts: list[str] = []
+            for child in cell._tc.iterchildren():
+                if isinstance(child, CT_P):
+                    text = (Paragraph(child, document).text or "").strip()
+                    if text:
+                        parts.append(text)
+                elif isinstance(child, CT_Tbl):
+                    nested = _extract_docx_table_rows(Table(child, document), document)
+                    parts.extend(nested)
+            if parts:
+                cells.append(" ".join(parts))
+        if cells:
+            lines.append(" — ".join(cells))
+    return lines
+
+
 def _iter_docx_blocks(document) -> list[tuple[str, str]]:
     from docx.oxml.table import CT_Tbl
     from docx.oxml.text.paragraph import CT_P
@@ -250,20 +281,8 @@ def _iter_docx_blocks(document) -> list[tuple[str, str]]:
             style = paragraph.style.name if paragraph.style is not None else ""
             blocks.append((style or "", paragraph.text or ""))
         elif isinstance(child, CT_Tbl):
-            table = Table(child, document)
-            for row in table.rows:
-                seen: set[int] = set()
-                cells: list[str] = []
-                for cell in row.cells:
-                    ident = id(cell._tc)
-                    if ident in seen:
-                        continue
-                    seen.add(ident)
-                    text = " ".join(p.text.strip() for p in cell.paragraphs if p.text and p.text.strip())
-                    if text:
-                        cells.append(text)
-                if cells:
-                    blocks.append(("", " — ".join(cells)))
+            for row_text in _extract_docx_table_rows(Table(child, document), document):
+                blocks.append(("", row_text))
     return blocks
 
 

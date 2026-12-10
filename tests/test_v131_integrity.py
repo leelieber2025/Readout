@@ -195,17 +195,18 @@ class OutputCollisionAndEpubUriTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             doc = Path(tmp) / "doc.txt"
-            doc.write_text("Only one chapter.", encoding="utf-8")
+            doc.write_text("# One\nAlpha.\n\n# Two\nBeta.\n", encoding="utf-8")
             out_dir = Path(tmp) / "doc (audio)"
-            out_dir.mkdir()
-            stale = out_dir / "99 - Old Chapter.mp3"
-            stale.write_bytes(b"stale")
             with mock.patch("readout.mp3encode._make_encoder") as make_enc:
                 enc = SimpleNamespace(encode=lambda b: b"\xff\xfb" + b[:8], flush=lambda: b"")
                 make_enc.return_value = enc
+                first = convert_document(doc, FakeEngine(), "Easton", 1.0, output_dir=out_dir)
+                self.assertEqual(len(first), 2)
+                # Re-convert with fewer chapters: old manifest-owned chapter 2 must be removed.
+                doc.write_text("Only one chapter.", encoding="utf-8")
                 written = convert_document(doc, FakeEngine(), "Easton", 1.0, output_dir=out_dir)
             self.assertEqual(len(written), 1)
-            self.assertFalse(stale.exists())
+            self.assertFalse(first[1].exists())
 
     def test_epub_percent_encoded_plus_non_ascii_and_fragment(self) -> None:
         container = (

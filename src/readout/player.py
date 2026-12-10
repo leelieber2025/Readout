@@ -90,7 +90,7 @@ class WaveOutPlayer:
         self._paused = False
         self._hwo = None
         self._rate: int | None = None
-        self._inflight: list[tuple[object, bytes, int | None]] = []
+        self._inflight: list[tuple[object, bytes, int | None, float]] = []
         self._last_finished_index: int | None = None
         self._winmm = None
 
@@ -102,7 +102,7 @@ class WaveOutPlayer:
     def current_chunk_index(self) -> int | None:
         with self._lock:
             self._reap()
-            for _header, _payload, idx in self._inflight:
+            for _header, _payload, idx, _dur in self._inflight:
                 if idx is not None:
                     return idx
             return self._last_finished_index
@@ -137,6 +137,10 @@ class WaveOutPlayer:
             raise RuntimeError(f"waveOutOpen failed with code {code}")
         self._hwo = handle
         self._rate = int(sample_rate)
+        if self._paused:
+            pause_code = winmm.waveOutPause(self._hwo)
+            if pause_code != 0:
+                get_logger().warning("waveOutPause after open returned %s", pause_code)
         get_logger().info("waveOut open %s Hz mono", sample_rate)
 
     def _reap(self) -> None:
@@ -144,13 +148,13 @@ class WaveOutPlayer:
         if self._hwo is None or winmm is None:
             return
         still = []
-        for header, payload, chunk_index in self._inflight:
+        for header, payload, chunk_index, duration in self._inflight:
             if header.dwFlags & self._WHDR_DONE:
                 winmm.waveOutUnprepareHeader(self._hwo, ctypes_byref(header), ctypes_sizeof(header))
                 if chunk_index is not None:
                     self._last_finished_index = chunk_index
             else:
-                still.append((header, payload, chunk_index))
+                still.append((header, payload, chunk_index, duration))
         self._inflight = still
 
     def write(self, samples: np.ndarray, sample_rate: int, *, chunk_index: int | None = None) -> None:
@@ -190,7 +194,8 @@ class WaveOutPlayer:
             if winmm.waveOutWrite(self._hwo, ctypes.byref(header), ctypes.sizeof(header)) != 0:
                 winmm.waveOutUnprepareHeader(self._hwo, ctypes.byref(header), ctypes.sizeof(header))
                 raise RuntimeError("waveOutWrite failed")
-            self._inflight.append((header, buffer, chunk_index))
+            duration = len(payload) / (2.0 * float(self._rate or sample_rate))
+            self._inflight.append((header, buffer, chunk_index, duration))
 
     def _reset_locked(self) -> None:
         if self._hwo is not None and self._winmm is not None:
@@ -234,20 +239,25 @@ class WaveOutPlayer:
     def close(self) -> None:
         with self._lock:
             if not self._stopped:
-                last_count = len(self._inflight)
+                last_head = self._inflight[0][0] if self._inflight else None
                 stalled_seconds = 0.0
                 while self._inflight and self._hwo is not None and not self._stopped:
                     self._reap()
                     if not self._inflight or self._stopped:
                         break
-                    if len(self._inflight) != last_count:
-                        last_count = len(self._inflight)
+                    head_entry = self._inflight[0]
+                    head_header = head_entry[0]
+                    head_duration = float(head_entry[3]) if len(head_entry) > 3 else 0.0
+                    head_timeout = max(30.0, head_duration + 15.0)
+                    if head_header is not last_head:
+                        last_head = head_header
                         stalled_seconds = 0.0
                     elif not self._paused:
                         stalled_seconds += 0.02
-                        if stalled_seconds >= 30.0:
+                        if stalled_seconds >= head_timeout:
                             get_logger().warning(
-                                "waveOut drain stalled for 30s (device disconnected?); resetting"
+                                "waveOut drain stalled for %.1fs (device disconnected?); resetting",
+                                stalled_seconds,
                             )
                             break
                     self._lock.release()
