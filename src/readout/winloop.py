@@ -204,8 +204,9 @@ def choose_save_wav_path(initial_dir: Path, default_name: str) -> Path | None:
 
 
 def _split_multisz(buf) -> list[str]:
-    raw = buf.raw.decode("utf-16le", errors="ignore")
-    parts = [part for part in raw.split("\x00") if part]
+    raw = buf[:]
+    head = raw.split("\x00\x00", 1)[0]
+    parts = [part for part in head.split("\x00") if part]
     if not parts:
         return []
     if len(parts) == 1:

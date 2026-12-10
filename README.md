@@ -1,5 +1,7 @@
 # ReadOut
 
+1.2.4: Fixed `AttributeError: 'c_wchar_Array_32768' object has no attribute 'raw'` in the Windows Open File dialog (`_split_multisz`) that broke tray "Convert document to MP3...".
+
 1.2.3: Fixes across document-to-MP3 conversion (PDF bookmark parsing & page-index chapter splitting, streaming MP3 encoding, dialog logging & COM cleanup, cancellation without truncated MP3s), concurrency & Win32 tray reliability, Kokoro DirectML fallback/locking, resumable model downloads, and C launcher buffer safety.
 
 1.2.2: Kokoro DirectML loads a patched `kokoro-v1.0-dml.onnx` so the depthwise ConvTranspose nodes run on the GPU; CPU still uses the original file and remains the fallback.
@@ -16,7 +18,7 @@ Two engines. **Phonon 31M** is the default. **Kokoro 82M fp32** is there when yo
 
 ### Unzip and run
 
-1. Unzip `ReadOut-1.2.3-win-x64.zip` to a normal folder, for example `C:\Tools\ReadOut`. Avoid a very long path.
+1. Unzip `ReadOut-1.2.4-win-x64.zip` to a normal folder, for example `C:\Tools\ReadOut`. Avoid a very long path.
 2. Double-click `ReadOut.exe`.
 3. A blue play-button icon appears in the notification area. The first launch downloads both models (about 400 MB). The tray tooltip shows the file and percent. `readout.log` records the same progress and any hash or network error. When one engine's files are verified, that engine can be used even if the other download is still going or has failed.
 4. Copy English text, then press **Ctrl+Alt+R**.
@@ -155,7 +157,7 @@ On a Linux machine with Python 3.10+, pip, and `x86_64-w64-mingw32-gcc` (`sudo a
 python3 build/build_windows.py
 ```
 
-The script downloads the official Windows embeddable CPython 3.12 and Windows-only wheels (`pip download --platform win_amd64 --only-binary=:all:`), compiles `ReadOut.exe`, and writes `dist/ReadOut-1.2.3-win-x64.zip`. It does not put model files in the zip. Python downloads are cached under `.cache/`.
+The script downloads the official Windows embeddable CPython 3.12 and Windows-only wheels (`pip download --platform win_amd64 --only-binary=:all:`), compiles `ReadOut.exe`, and writes `dist/ReadOut-1.2.4-win-x64.zip`. It does not put model files in the zip. Python downloads are cached under `.cache/`.
 
 Linux checks:
 
@@ -315,7 +317,7 @@ Kokoro 的音素来自打包进去的 **espeak-ng**（按音色 id 选美式或�
 python3 build/build_windows.py
 ```
 
-脚本会下载 Windows 官方嵌入式 CPython 3.12 和仅限 Windows 的 wheel，编译 `ReadOut.exe`，并写出 `dist/ReadOut-1.2.3-win-x64.zip`。压缩包里没有模型文件。
+脚本会下载 Windows 官方嵌入式 CPython 3.12 和仅限 Windows 的 wheel，编译 `ReadOut.exe`，并写出 `dist/ReadOut-1.2.4-win-x64.zip`。压缩包里没有模型文件。
 
 在 Linux 上检查：
 

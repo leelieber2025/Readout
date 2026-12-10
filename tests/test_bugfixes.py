@@ -130,6 +130,42 @@ class ConvertAndEncodingFixTests(unittest.TestCase):
         decoded = decode_text(b"abc\x81def")
         self.assertTrue(decoded.startswith("abc") and decoded.endswith("def"))
 
+    def test_split_multisz_unicode_buffer(self) -> None:
+        import ctypes
+        from readout.winloop import _split_multisz
+
+        single = ctypes.create_unicode_buffer(64)
+        for i, ch in enumerate("C:\\Docs\\paper.docx\x00\x00"):
+            single[i] = ch
+        self.assertEqual(_split_multisz(single), ["C:\\Docs\\paper.docx"])
+
+        multi = ctypes.create_unicode_buffer(64)
+        for i, ch in enumerate("C:\\Docs\x00a.docx\x00b.pdf\x00\x00ignored"):
+            multi[i] = ch
+        self.assertEqual(
+            _split_multisz(multi),
+            [str(Path("C:\\Docs") / "a.docx"), str(Path("C:\\Docs") / "b.pdf")],
+        )
+
+    def test_docx_paragraphs_and_tables(self) -> None:
+        import docx
+        from readout.documents import chapters_from_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sample.docx"
+            doc = docx.Document()
+            doc.add_heading("Chapter 1", level=1)
+            doc.add_paragraph("Hello from Word.")
+            table = doc.add_table(rows=1, cols=2)
+            table.cell(0, 0).text = "Col A"
+            table.cell(0, 1).text = "Col B"
+            doc.save(path)
+            chapters = chapters_from_path(path)
+        self.assertEqual(len(chapters), 1)
+        self.assertEqual(chapters[0].title, "Chapter 1")
+        self.assertIn("Hello from Word.", chapters[0].text)
+        self.assertIn("Col A", chapters[0].text)
+
 
 class ChunkerConfigAndMiscFixTests(unittest.TestCase):
     def test_sentence_splitting_quotes_parens_and_numbers(self) -> None:
