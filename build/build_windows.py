@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build ReadOut-1.2.3-win-x64.zip. Models are not included."""
+"""Build ReadOut-1.2.4-win-x64.zip. Models are not included."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ CACHE = ROOT / ".cache"
 WHEELHOUSE = CACHE / "wheelhouse-win"
 WORK = CACHE / "win-stage"
 DIST = ROOT / "dist"
-ZIP_NAME = "ReadOut-1.2.3-win-x64.zip"
+ZIP_NAME = "ReadOut-1.2.4-win-x64.zip"
 
 PACKAGES = [
     "numpy>=2.0.2,<3",
