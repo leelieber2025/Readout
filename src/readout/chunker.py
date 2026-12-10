@@ -222,7 +222,7 @@ def _wrap(text: str, max_chars: int) -> list[str]:
 def split_for_speech(
     text: str,
     max_chars: int = 320,
-    max_total: int = 30000,
+    max_total: int | None = 30000,
     *,
     clean_pdf: bool = True,
 ) -> list[str]:
@@ -230,8 +230,12 @@ def split_for_speech(
     cleaned = clean_text_for_speech(text, clean_pdf=clean_pdf)
     if not cleaned:
         return []
-    if len(cleaned) > max_total:
+    if max_total is not None and max_total > 0 and len(cleaned) > max_total:
+        from readout.logutil import get_logger
+
+        original_len = len(cleaned)
         cleaned = cleaned[:max_total].rsplit(" ", 1)[0].rstrip() or cleaned[:max_total]
+        get_logger().warning("text truncated from %s to %s chars (limit %s)", original_len, len(cleaned), max_total)
     chunks: list[str] = []
     for line in cleaned.split("\n"):
         line = line.strip()

@@ -17,7 +17,7 @@ class PcmPlayer(Protocol):
     @property
     def paused(self) -> bool: ...
 
-    def write(self, samples: np.ndarray, sample_rate: int) -> None: ...
+    def write(self, samples: np.ndarray, sample_rate: int, *, chunk_index: int | None = None) -> None: ...
 
     def pause(self) -> None: ...
 
@@ -36,17 +36,24 @@ class MemoryPlayer:
         self.sample_rate: int | None = None
         self._stopped = False
         self._paused = False
+        self._current_chunk_index: int | None = None
 
     @property
     def paused(self) -> bool:
         return self._paused
 
-    def write(self, samples: np.ndarray, sample_rate: int) -> None:
+    @property
+    def current_chunk_index(self) -> int | None:
+        return self._current_chunk_index
+
+    def write(self, samples: np.ndarray, sample_rate: int, *, chunk_index: int | None = None) -> None:
         if self._stopped:
             return
         audio = np.asarray(samples, dtype=np.float32).reshape(-1)
         if audio.size == 0:
             return
+        if chunk_index is not None:
+            self._current_chunk_index = chunk_index
         self.parts.append(audio)
         self.sample_rate = int(sample_rate)
 
@@ -83,12 +90,22 @@ class WaveOutPlayer:
         self._paused = False
         self._hwo = None
         self._rate: int | None = None
-        self._inflight: list[tuple[object, bytes]] = []
+        self._inflight: list[tuple[object, bytes, int | None]] = []
+        self._last_finished_index: int | None = None
         self._winmm = None
 
     @property
     def paused(self) -> bool:
         return self._paused
+
+    @property
+    def current_chunk_index(self) -> int | None:
+        with self._lock:
+            self._reap()
+            for _header, _payload, idx in self._inflight:
+                if idx is not None:
+                    return idx
+            return self._last_finished_index
 
     def _open(self, sample_rate: int) -> None:
         import ctypes
@@ -124,15 +141,19 @@ class WaveOutPlayer:
 
     def _reap(self) -> None:
         winmm = self._winmm
+        if self._hwo is None or winmm is None:
+            return
         still = []
-        for header, payload in self._inflight:
+        for header, payload, chunk_index in self._inflight:
             if header.dwFlags & self._WHDR_DONE:
                 winmm.waveOutUnprepareHeader(self._hwo, ctypes_byref(header), ctypes_sizeof(header))
+                if chunk_index is not None:
+                    self._last_finished_index = chunk_index
             else:
-                still.append((header, payload))
+                still.append((header, payload, chunk_index))
         self._inflight = still
 
-    def write(self, samples: np.ndarray, sample_rate: int) -> None:
+    def write(self, samples: np.ndarray, sample_rate: int, *, chunk_index: int | None = None) -> None:
         import ctypes
 
         with self._lock:
@@ -169,7 +190,7 @@ class WaveOutPlayer:
             if winmm.waveOutWrite(self._hwo, ctypes.byref(header), ctypes.sizeof(header)) != 0:
                 winmm.waveOutUnprepareHeader(self._hwo, ctypes.byref(header), ctypes.sizeof(header))
                 raise RuntimeError("waveOutWrite failed")
-            self._inflight.append((header, buffer))
+            self._inflight.append((header, buffer, chunk_index))
 
     def _reset_locked(self) -> None:
         if self._hwo is not None and self._winmm is not None:

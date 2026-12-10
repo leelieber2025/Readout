@@ -1,5 +1,7 @@
 # ReadOut
 
+1.3.1: Integrity & reliability fixes: removed the 30,000-char truncation on document-to-MP3 chapters, fixed producer queue-full audio drops on normal completion, fixed playback-failure producer hang/lock retention, added collision-free batch output directories & stale MP3 cleanup, fixed percent-encoded EPUB paths (`%20`, non-ASCII) with missing-item warnings, tracked actual *played* (not pre-buffered) sentence index for Previous/Next navigation, and added `pyproject.toml`.
+
 1.3.0: Added EPUB document conversion, automatic PDF running header/footer stripping, optional single-MP3 chapter merging & `.m3u8` playlists, Kokoro DirectML session tuning + first-run DirectML-vs-CPU auto-benchmark, larger offline conversion chunking, Previous/Next sentence controls (`Ctrl+Alt+Left` / `Ctrl+Alt+Right`), live tray conversion progress & quick "Open last MP3 folder", pinned Windows wheel versions, and slimmer bundle packaging.
 
 1.2.4: Fixed `AttributeError: 'c_wchar_Array_32768' object has no attribute 'raw'` in the Windows Open File dialog (`_split_multisz`) that broke tray "Convert document to MP3...".
@@ -20,12 +22,12 @@ Two engines. **Phonon 31M** is the default. **Kokoro 82M fp32** is there when yo
 
 ### Unzip and run
 
-1. Unzip `ReadOut-1.3.0-win-x64.zip` to a normal folder, for example `C:\Tools\ReadOut`. Avoid a very long path.
+1. Unzip `ReadOut-1.3.1-win-x64.zip` to a normal folder, for example `C:\Tools\ReadOut`. Avoid a very long path.
 2. Double-click `ReadOut.exe`.
 3. A blue play-button icon appears in the notification area. The first launch downloads both models (about 400 MB). The tray tooltip shows the file and percent. `readout.log` records the same progress and any hash or network error. When one engine's files are verified, that engine can be used even if the other download is still going or has failed.
 4. Copy English text, then press **Ctrl+Alt+R**.
 
-Drop a PDF, DOCX, TXT, or Markdown file onto `ReadOut.exe`, or use the tray item **Convert document to MP3...**. The tray action is two steps: the usual Open dialog (those file types, multi-select), then a folder picker for where to save. Drag-and-drop uses that same folder picker. Cancel either dialog and nothing is converted. The picker opens on the last folder you chose (`convert_output_dir` in `config.json`), or on the source file's folder the first time. Each document still becomes a `<file name> (audio)` folder inside the folder you picked, with one MP3 per chapter. From a command prompt: `ReadOut.exe convert --out D:\Audio chapter.pdf`. Without `--out`, the command uses the saved folder, or the source folder if you have not chosen one yet. A scanned PDF with no text layer is reported as `no extractable text (OCR not supported)`. **Cancel conversion** stops the job. Clipboard hotkeys stay available; if a conversion is using the voice model, reading waits for the current sentence to finish.
+Drop a PDF, DOCX, EPUB, TXT, or Markdown file onto `ReadOut.exe`, or use the tray item **Convert document to MP3...**. The tray action is two steps: the usual Open dialog (those file types, multi-select), then a folder picker for where to save. Drag-and-drop uses that same folder picker. Cancel either dialog and nothing is converted. The picker opens on the last folder you chose (`convert_output_dir` in `config.json`), or on the source file's folder the first time. Each document still becomes a `<file name> (audio)` folder inside the folder you picked, with one MP3 per chapter. From a command prompt: `ReadOut.exe convert --out D:\Audio chapter.pdf`. Without `--out`, the command uses the saved folder, or the source folder if you have not chosen one yet. A scanned PDF with no text layer is reported as `no extractable text (OCR not supported)`. **Cancel conversion** stops the job. Clipboard hotkeys stay available; if a conversion is using the voice model, reading waits for the current sentence to finish.
 
 If Windows SmartScreen says the program is unrecognized, choose **More info** → **Run anyway**. The executable is unsigned. You can also double-click `ReadOut.vbs`, which starts the same program with no console window.
 
@@ -41,6 +43,8 @@ Settings, the log, and the models stay in this folder. You can move the folder t
 | Ctrl+Alt+X | Read current selection (sends Ctrl+C automatically and speaks). |
 | Ctrl+Alt+P | Pause or resume playback. |
 | Ctrl+Alt+S | Stop playback. |
+| Ctrl+Alt+Left | Repeat the previous sentence while speaking. |
+| Ctrl+Alt+Right | Skip to the next sentence while speaking. |
 
 All four chords are in `config.json` (`hotkey_read`, `hotkey_selection`, `hotkey_pause`, `hotkey_stop`). Edit them, save, and start the program again. Examples: `ctrl+alt+r`, `ctrl+shift+f8`. If Windows reports that the chord is already registered, `readout.log` says so. Pick another chord.
 
@@ -159,7 +163,7 @@ On a Linux machine with Python 3.10+, pip, and `x86_64-w64-mingw32-gcc` (`sudo a
 python3 build/build_windows.py
 ```
 
-The script downloads the official Windows embeddable CPython 3.12 and Windows-only wheels (`pip download --platform win_amd64 --only-binary=:all:`), compiles `ReadOut.exe`, and writes `dist/ReadOut-1.3.0-win-x64.zip`. It does not put model files in the zip. Python downloads are cached under `.cache/`.
+The script downloads the official Windows embeddable CPython 3.12 and Windows-only wheels (`pip download --platform win_amd64 --only-binary=:all:`), compiles `ReadOut.exe`, and writes `dist/ReadOut-1.3.1-win-x64.zip`. It does not put model files in the zip. Python downloads are cached under `.cache/`.
 
 Linux checks:
 
@@ -206,6 +210,8 @@ ReadOut 以前叫 KoloRead。把旧版的 `config.json` 拷到 `ReadOut.exe` 旁
 | Ctrl+Alt+X | 划词即读（自动复制当前选中文字并朗读）。 |
 | Ctrl+Alt+P | 暂停 / 继续播放。 |
 | Ctrl+Alt+S | 停止播放。 |
+| Ctrl+Alt+Left | 朗读中重读上一句。 |
+| Ctrl+Alt+Right | 朗读中跳到下一句。 |
 
 快捷键写在旁边的 `config.json` 里（`hotkey_read`、`hotkey_selection`、`hotkey_pause`、`hotkey_stop`）。改完保存，重新打开程序。例如 `ctrl+shift+f8`。如果这个组合已经被别的软件占用，日志里会有 Windows 错误码，换一组即可。
 
@@ -319,7 +325,7 @@ Kokoro 的音素来自打包进去的 **espeak-ng**（按音色 id 选美式或�
 python3 build/build_windows.py
 ```
 
-脚本会下载 Windows 官方嵌入式 CPython 3.12 和仅限 Windows 的 wheel，编译 `ReadOut.exe`，并写出 `dist/ReadOut-1.3.0-win-x64.zip`。压缩包里没有模型文件。
+脚本会下载 Windows 官方嵌入式 CPython 3.12 和仅限 Windows 的 wheel，编译 `ReadOut.exe`，并写出 `dist/ReadOut-1.3.1-win-x64.zip`。压缩包里没有模型文件。
 
 在 Linux 上检查：
 

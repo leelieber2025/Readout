@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import Counter
@@ -13,6 +14,7 @@ from pathlib import Path
 from readout.chapters import Chapter, chapters_from_blocks, chapters_from_text
 from readout.chunker import clean_text_for_speech
 from readout.encoding import decode_text
+from readout.logutil import get_logger
 
 _DIGITS = re.compile(r"\d+")
 
@@ -175,15 +177,28 @@ def _epub_chapters(path: Path, *, clean_pdf: bool) -> list[Chapter]:
                     spine_ids.append(idref)
 
         chapters: list[Chapter] = []
+        missing_items: list[str] = []
         for index, item_id in enumerate(spine_ids, start=1):
             entry = manifest.get(item_id)
             if not entry:
+                missing_items.append(item_id)
                 continue
             href, media = entry
             if media and "html" not in media.lower() and "xml" not in media.lower():
                 continue
-            full = posixpath.normpath(posixpath.join(opf_dir, href.split("#", 1)[0]))
-            if full not in names:
+            raw_rel = href.split("#", 1)[0]
+            decoded_rel = urllib.parse.unquote(raw_rel)
+            candidates = []
+            for rel in (decoded_rel, raw_rel):
+                joined = posixpath.normpath(posixpath.join(opf_dir, rel.lstrip("/"))) if rel.startswith("/") else posixpath.normpath(posixpath.join(opf_dir, rel))
+                if joined not in candidates:
+                    candidates.append(joined)
+                stripped = rel.lstrip("/")
+                if stripped not in candidates:
+                    candidates.append(stripped)
+            full = next((cand for cand in candidates if cand in names), None)
+            if full is None:
+                missing_items.append(decoded_rel or raw_rel)
                 continue
             parser = _XhtmlTextExtractor()
             parser.feed(decode_text(archive.read(full)))
@@ -192,6 +207,13 @@ def _epub_chapters(path: Path, *, clean_pdf: bool) -> list[Chapter]:
                 continue
             title = parser.heading or f"Section {index}"
             chapters.append(Chapter(title, text))
+        if missing_items:
+            get_logger().warning(
+                "EPUB %s skipped %s missing spine item(s): %s",
+                path.name,
+                len(missing_items),
+                ", ".join(missing_items[:5]),
+            )
 
     finalized = _finalize_chapters(chapters, clean_pdf)
     if not finalized:

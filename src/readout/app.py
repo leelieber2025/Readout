@@ -450,7 +450,7 @@ class App:
             self._notify(f"Document conversion failed: {exc}")
 
     def _convert_worker(self, paths: list[Path], output_parent: Path) -> None:
-        from readout.convert import convert_document
+        from readout.convert import convert_document, plan_output_dirs
         from readout.documents import NoExtractableText
         from readout.models import engine_ready
 
@@ -467,6 +467,7 @@ class App:
                 self._notify(f"Could not load {name}: {exc}")
                 return
             voice = self.config.voice_for(name)
+            output_dirs = plan_output_dirs(paths, output_parent)
             for path in paths:
                 if self._convert_cancel.is_set():
                     self._notify("Conversion cancelled")
@@ -486,6 +487,7 @@ class App:
                         cancel=self._convert_cancel,
                         progress=progress,
                         output_parent=output_parent,
+                        output_dir=output_dirs[path],
                         merge=self.config.convert_merge_mp3,
                     )
                     if self._convert_cancel.is_set():
