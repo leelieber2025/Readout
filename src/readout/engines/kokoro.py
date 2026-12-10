@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -28,6 +30,7 @@ DML_MODEL_SIZE = 325_510_548
 # Quadro P1000) accepts the session and then fails the first run.
 _WARMUP_TEXT = "Hello."
 _WARMUP_VOICE = "af_heart"
+_BENCH_TEXT = "The quick brown fox jumps over the lazy dog."
 
 
 def load_attempts(preference: str, available: list[str]) -> list[tuple[list[str], bool]]:
@@ -128,22 +131,30 @@ class KokoroEngine:
         model_path: Path,
         voices_path: Path,
         preference: str = "auto",
+        bench_cache: Path | None = None,
     ) -> None:
         self.model_path = Path(model_path)
         self.voices_path = Path(voices_path)
         self.preference = preference
+        self.bench_cache = Path(bench_cache) if bench_cache is not None else None
         self._lock = threading.RLock()
         self._kokoro = None
         self._active = "not loaded"
         self._detail = ""
         self._available: list[str] = []
         self._fallback_reason = ""
+        self._bench_note = ""
 
     def _session(self, providers: list[str], disable_fusion: bool, model_path: Path, device_id: int | None):
         import onnxruntime as ort
 
         options = ort.SessionOptions()
         options.log_severity_level = 3
+        if DIRECTML in providers:
+            # ONNX Runtime DirectML recommends disabling mem_pattern for dynamic shapes
+            # and running sequentially to avoid redundant GPU memory reallocations.
+            options.enable_mem_pattern = False
+            options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         if disable_fusion:
             # Keep the original Conv and ConvTranspose nodes. DirectML has
             # rejected the fused ConvTranspose in this graph (0x80070057).
@@ -218,6 +229,45 @@ class KokoroEngine:
             self._detail = detail
             logger.info("Kokoro CPU session ready after DirectML failure")
 
+    def _read_bench(self, key: str) -> dict | None:
+        if self.bench_cache is None or not self.bench_cache.is_file():
+            return None
+        try:
+            data = json.loads(self.bench_cache.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        entry = data.get(key) if isinstance(data, dict) else None
+        return entry if isinstance(entry, dict) else None
+
+    def _write_bench(self, key: str, entry: dict) -> None:
+        if self.bench_cache is None:
+            return
+        try:
+            existing: dict = {}
+            if self.bench_cache.is_file():
+                try:
+                    loaded = json.loads(self.bench_cache.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        existing = loaded
+                except (OSError, json.JSONDecodeError):
+                    existing = {}
+            existing[key] = entry
+            self.bench_cache.parent.mkdir(parents=True, exist_ok=True)
+            self.bench_cache.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    def _time_sentence(self, kokoro) -> int:
+        start = time.perf_counter()
+        kokoro.create(
+            _BENCH_TEXT,
+            voice=_WARMUP_VOICE,
+            speed=1.0,
+            lang="en-us",
+            trim=True,
+        )
+        return max(1, int(round((time.perf_counter() - start) * 1000)))
+
     def _ensure(self):
         with self._lock:
             if self._kokoro is not None:
@@ -236,9 +286,20 @@ class KokoroEngine:
                 self.preference,
             )
             pref = (self.preference or "auto").lower()
-            if pref != "cpu" and DIRECTML in self._available:
-                chosen = choose_dml_device_id()
-                device_ids = [chosen] if chosen == 0 else [chosen, 0]
+            chosen_dml = choose_dml_device_id() if DIRECTML in self._available else 0
+            bench_key = f"dml:{chosen_dml}"
+            skip_dml_for_speed = False
+            if pref == "auto" and DIRECTML in self._available:
+                cached = self._read_bench(bench_key)
+                if cached and cached.get("winner") == "cpu":
+                    skip_dml_for_speed = True
+                    self._bench_note = (
+                        f"auto benchmark picked CPU ({cached.get('cpu_ms')}ms vs DirectML {cached.get('dml_ms')}ms)"
+                    )
+                    logger.info("Kokoro %s", self._bench_note)
+
+            if pref != "cpu" and not skip_dml_for_speed and DIRECTML in self._available:
+                device_ids = [chosen_dml] if chosen_dml == 0 else [chosen_dml, 0]
                 errors: list[BaseException] = []
                 for device_id in device_ids:
                     try:
@@ -252,6 +313,27 @@ class KokoroEngine:
                                 f"DirectML device_id={device_id} silently fell back to {detail}"
                             )
                         self._warmup_instance(kokoro)
+                        if pref == "auto" and self.bench_cache is not None and self._read_bench(bench_key) is None:
+                            dml_ms = self._time_sentence(kokoro)
+                            cpu_kokoro, cpu_label, cpu_detail = self._build_kokoro([CPU], False, self.model_path, None)
+                            self._warmup_instance(cpu_kokoro)
+                            cpu_ms = self._time_sentence(cpu_kokoro)
+                            winner = "directml" if dml_ms < cpu_ms else "cpu"
+                            self._write_bench(bench_key, {"winner": winner, "dml_ms": dml_ms, "cpu_ms": cpu_ms})
+                            logger.info(
+                                "Kokoro auto benchmark device_id=%s: DirectML=%sms CPU=%sms -> %s",
+                                device_id,
+                                dml_ms,
+                                cpu_ms,
+                                winner,
+                            )
+                            if winner == "cpu":
+                                self._bench_note = f"auto benchmark picked CPU ({cpu_ms}ms vs DirectML {dml_ms}ms)"
+                                self._kokoro = cpu_kokoro
+                                self._active = cpu_label
+                                self._detail = cpu_detail
+                                return self._kokoro
+                            self._bench_note = f"auto benchmark picked DirectML ({dml_ms}ms vs CPU {cpu_ms}ms)"
                         self._kokoro = kokoro
                         self._active = active_label
                         self._detail = detail
@@ -289,8 +371,10 @@ class KokoroEngine:
             return f"Kokoro 82M fp32 · unavailable ({exc})"
         if self._active == "DirectML":
             extra = " · GPU via DirectML"
-            if "fusion off" in self._detail:
-                extra += " (graph fusion off)"
+            if self._bench_note:
+                extra += f" ({self._bench_note})"
+        elif self._bench_note:
+            extra = f" · {self._bench_note}"
         elif self._fallback_reason:
             reason = self._fallback_reason.replace("\n", " ")
             if len(reason) > 160:

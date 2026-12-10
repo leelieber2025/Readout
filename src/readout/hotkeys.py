@@ -18,6 +18,19 @@ _MODS = {
 }
 
 
+_NAMED_KEYS = {
+    "space": 0x20,
+    "pageup": 0x21,
+    "pagedown": 0x22,
+    "end": 0x23,
+    "home": 0x24,
+    "left": 0x25,
+    "up": 0x26,
+    "right": 0x27,
+    "down": 0x28,
+}
+
+
 def parse_hotkey(spec: str) -> tuple[int, int]:
     """Return ``(modifiers, virtual_key)`` for RegisterHotKey.
 
@@ -40,8 +53,8 @@ def parse_hotkey(spec: str) -> tuple[int, int]:
         raise ValueError(f"hotkey has no key: {spec!r}")
     if len(key) == 1 and key.isascii() and key.isalnum():
         vk = ord(key.upper())
-    elif key == "space":
-        vk = 0x20
+    elif key in _NAMED_KEYS:
+        vk = _NAMED_KEYS[key]
     elif key.startswith("f") and key[1:].isascii() and key[1:].isdigit():
         number = int(key[1:])
         if not 1 <= number <= 24:

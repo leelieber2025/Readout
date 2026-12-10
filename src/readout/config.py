@@ -17,6 +17,8 @@ DEFAULT_READ_HOTKEY = "ctrl+alt+r"
 DEFAULT_SELECTION_HOTKEY = "ctrl+alt+x"
 DEFAULT_PAUSE_HOTKEY = "ctrl+alt+p"
 DEFAULT_STOP_HOTKEY = "ctrl+alt+s"
+DEFAULT_PREV_HOTKEY = "ctrl+alt+left"
+DEFAULT_NEXT_HOTKEY = "ctrl+alt+right"
 ENGINES = ("phonon", "kokoro")
 SPEED_PRESETS = (0.75, 0.9, 1.0, 1.15, 1.3, 1.5)
 SPEED_MIN = 0.5
@@ -39,8 +41,11 @@ class Config:
     hotkey_selection: str = DEFAULT_SELECTION_HOTKEY
     hotkey_pause: str = DEFAULT_PAUSE_HOTKEY
     hotkey_stop: str = DEFAULT_STOP_HOTKEY
+    hotkey_prev: str = DEFAULT_PREV_HOTKEY
+    hotkey_next: str = DEFAULT_NEXT_HOTKEY
     kokoro_provider: str = "auto"
     convert_output_dir: str = ""
+    convert_merge_mp3: bool = False
 
     def voice_for(self, engine: str) -> str:
         return self.voices.get(engine) or (
@@ -60,8 +65,11 @@ class Config:
             "hotkey_selection": self.hotkey_selection,
             "hotkey_pause": self.hotkey_pause,
             "hotkey_stop": self.hotkey_stop,
+            "hotkey_prev": self.hotkey_prev,
+            "hotkey_next": self.hotkey_next,
             "kokoro_provider": self.kokoro_provider,
             "convert_output_dir": self.convert_output_dir,
+            "convert_merge_mp3": self.convert_merge_mp3,
         }
 
 
@@ -105,6 +113,8 @@ def config_from_dict(data: dict) -> Config:
     selection_key = str(data.get("hotkey_selection") or DEFAULT_SELECTION_HOTKEY).strip().lower()
     pause_key = str(data.get("hotkey_pause") or DEFAULT_PAUSE_HOTKEY).strip().lower()
     stop_key = str(data.get("hotkey_stop") or DEFAULT_STOP_HOTKEY).strip().lower()
+    prev_key = str(data.get("hotkey_prev") or DEFAULT_PREV_HOTKEY).strip().lower()
+    next_key = str(data.get("hotkey_next") or DEFAULT_NEXT_HOTKEY).strip().lower()
     output_dir = data.get("convert_output_dir") or ""
     if not isinstance(output_dir, str):
         output_dir = str(output_dir)
@@ -120,8 +130,11 @@ def config_from_dict(data: dict) -> Config:
         hotkey_selection=selection_key or DEFAULT_SELECTION_HOTKEY,
         hotkey_pause=pause_key or DEFAULT_PAUSE_HOTKEY,
         hotkey_stop=stop_key or DEFAULT_STOP_HOTKEY,
+        hotkey_prev=prev_key or DEFAULT_PREV_HOTKEY,
+        hotkey_next=next_key or DEFAULT_NEXT_HOTKEY,
         kokoro_provider=provider,
         convert_output_dir=output_dir.strip(),
+        convert_merge_mp3=_parse_bool(data.get("convert_merge_mp3", False), False),
     )
 
 

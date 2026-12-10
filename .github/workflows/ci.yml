@@ -16,10 +16,15 @@ jobs:
           python-version: "3.12"
 
       - name: Install test packages
-        run: python -m pip install --upgrade pip numpy lameenc python-docx truststore certifi
+        run: python -m pip install --upgrade pip numpy lameenc python-docx pypdfium2 truststore certifi
 
       - name: Unit tests
         run: python -m unittest discover -s tests -v
+
+      - name: CLI smoke check
+        env:
+          PYTHONPATH: src
+        run: python -m readout --version
 
       - name: Compile check
         run: python -m compileall -f -q src tests build

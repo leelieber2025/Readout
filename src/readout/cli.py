@@ -97,6 +97,7 @@ def _convert_cli(files: list[str], out: str | None, interactive: bool) -> int:
                 config.speed,
                 clean_pdf=config.clean_pdf_text,
                 output_parent=parent,
+                merge=config.convert_merge_mp3,
             )
             for item in written:
                 print(item)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build ReadOut-1.2.4-win-x64.zip. Models are not included."""
+"""Build ReadOut-1.3.0-win-x64.zip. Models are not included."""
 
 from __future__ import annotations
 
@@ -19,20 +19,20 @@ CACHE = ROOT / ".cache"
 WHEELHOUSE = CACHE / "wheelhouse-win"
 WORK = CACHE / "win-stage"
 DIST = ROOT / "dist"
-ZIP_NAME = "ReadOut-1.2.4-win-x64.zip"
+ZIP_NAME = "ReadOut-1.3.0-win-x64.zip"
 
 PACKAGES = [
-    "numpy>=2.0.2,<3",
+    "numpy==2.5.5",
     "ptts==0.8.1",
     "kokoro-onnx==0.6.1",
-    "pystray",
-    "pillow",
+    "pystray==0.19.5",
+    "pillow==13.0.0",
     "onnxruntime-directml==1.24.4",
-    "pypdfium2",
-    "python-docx",
-    "lameenc",
-    "truststore",
-    "certifi",
+    "pypdfium2==5.15.2",
+    "python-docx==1.2.0",
+    "lameenc==1.9.0",
+    "truststore==0.10.5",
+    "certifi==2026.11.20",
     "onnx==1.23.2",
     "ml_dtypes==0.7.0",
 ]
@@ -162,6 +162,26 @@ def install_wheel(wheel: Path, target: Path) -> None:
                 shutil.copyfileobj(src, out)
 
 
+def _trim_site(site: Path) -> None:
+    """Remove test suites, headers, and debug symbols from staged site-packages."""
+    removed_bytes = 0
+    for pkg in ("numpy", "onnx", "sympy", "lxml", "joblib", "docx"):
+        pkg_dir = site / pkg
+        if not pkg_dir.is_dir():
+            continue
+        for test_dir in list(pkg_dir.rglob("tests")) + list(pkg_dir.rglob("test")):
+            if test_dir.is_dir():
+                removed_bytes += sum(f.stat().st_size for f in test_dir.rglob("*") if f.is_file())
+                shutil.rmtree(test_dir, ignore_errors=True)
+    for path in list(site.rglob("*")):
+        if path.is_dir() and path.name == "__pycache__":
+            shutil.rmtree(path, ignore_errors=True)
+        elif path.is_file() and path.suffix.lower() in {".pdb", ".pyc", ".pyi", ".c", ".cpp", ".h", ".hpp"}:
+            removed_bytes += path.stat().st_size
+            path.unlink(missing_ok=True)
+    print(f"trimmed {removed_bytes / (1024 * 1024):.1f} MiB from site-packages")
+
+
 def stage(embed_zip: Path, wheels: list[Path]) -> None:
     if WORK.exists():
         shutil.rmtree(WORK)
@@ -178,6 +198,7 @@ def stage(embed_zip: Path, wheels: list[Path]) -> None:
     for wheel in wheels:
         print("install", wheel.name)
         install_wheel(wheel, site)
+    _trim_site(site)
     _run([sys.executable, str(ROOT / "build" / "check_bundle.py"), str(site)])
     ignore = shutil.ignore_patterns("__pycache__", "*.pyc")
     shutil.copytree(ROOT / "src" / "readout", WORK / "app" / "readout", ignore=ignore)
@@ -212,8 +233,11 @@ def stage(embed_zip: Path, wheels: list[Path]) -> None:
         "hotkey_selection": "ctrl+alt+x",
         "hotkey_pause": "ctrl+alt+p",
         "hotkey_stop": "ctrl+alt+s",
+        "hotkey_prev": "ctrl+alt+left",
+        "hotkey_next": "ctrl+alt+right",
         "kokoro_provider": "auto",
         "convert_output_dir": "",
+        "convert_merge_mp3": False,
     }
     (WORK / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     banned = []

@@ -108,17 +108,42 @@ def convert_document(
     cancel: threading.Event | None = None,
     progress=None,
     output_parent: Path | None = None,
+    merge: bool = False,
+    max_chars: int | None = None,
 ) -> list[Path]:
-    """Synthesize ``path`` into one MP3 per chapter under ``output_parent``."""
+    """Synthesize ``path`` into MP3 file(s) under ``output_parent``."""
     logger = get_logger()
     chapters = chapters_from_path(path, clean_pdf=clean_pdf)
     chapters = [chapter for chapter in chapters if chapter.text.strip()]
     if not chapters:
         raise NoExtractableText("no extractable text (OCR not supported)")
+    if max_chars is None:
+        max_chars = 480 if getattr(engine, "id", "") == "kokoro" else 320
     folder = output_dir_for(path, output_parent)
     folder.mkdir(parents=True, exist_ok=True)
-    written: list[Path] = []
     total = len(chapters)
+    if merge:
+        destination = folder / f"{safe_title(path.stem)}.mp3"
+        try:
+            wrote = write_mp3_stream(
+                destination,
+                _iter_merged_chunks(
+                    path, chapters, engine, voice, speed, cancel, progress, max_chars
+                ),
+                title=path.stem,
+                album=path.stem,
+                track=1,
+                total=1,
+            )
+        except _ConversionCancelled:
+            logger.info("conversion cancelled mid-book: %s", path.name)
+            return []
+        if not wrote:
+            return []
+        logger.info("wrote merged %s", destination)
+        return [destination]
+
+    written: list[Path] = []
     for index, chapter in enumerate(chapters, start=1):
         if cancel is not None and cancel.is_set():
             logger.info("conversion cancelled: %s", path.name)
@@ -129,7 +154,7 @@ def convert_document(
         try:
             wrote = write_mp3_stream(
                 destination,
-                _iter_chapter_chunks(engine, chapter, voice, speed, cancel),
+                _iter_chapter_chunks(engine, chapter, voice, speed, cancel, max_chars=max_chars),
                 title=chapter.title,
                 album=path.stem,
                 track=index,
@@ -142,12 +167,36 @@ def convert_document(
             continue
         written.append(destination)
         logger.info("wrote %s", destination)
+    if len(written) > 1 and (cancel is None or not cancel.is_set()):
+        _write_playlist(folder, written)
     return written
 
 
-def _iter_chapter_chunks(engine, chapter: Chapter, voice: str, speed: float, cancel):
+def _write_playlist(folder: Path, files: list[Path]) -> Path:
+    playlist = folder / "playlist.m3u8"
+    lines = ["#EXTM3U"]
+    for item in files:
+        lines.append(item.name)
+    playlist.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return playlist
+
+
+def _iter_merged_chunks(path: Path, chapters: list[Chapter], engine, voice: str, speed: float, cancel, progress, max_chars: int):
+    total = len(chapters)
+    silence = np.zeros(int(24000 * 0.6), dtype=np.float32)
+    for index, chapter in enumerate(chapters, start=1):
+        if cancel is not None and cancel.is_set():
+            raise _ConversionCancelled()
+        if progress:
+            progress(path.name, index, total, chapter.title)
+        if index > 1:
+            yield silence, 24000
+        yield from _iter_chapter_chunks(engine, chapter, voice, speed, cancel, max_chars=max_chars)
+
+
+def _iter_chapter_chunks(engine, chapter: Chapter, voice: str, speed: float, cancel, *, max_chars: int = 320):
     stop = cancel or threading.Event()
-    for sentence in split_for_speech(chapter.text, clean_pdf=False):
+    for sentence in split_for_speech(chapter.text, max_chars=max_chars, clean_pdf=False):
         if stop.is_set():
             raise _ConversionCancelled()
         for audio in engine.synthesize(sentence, voice, speed, stop):

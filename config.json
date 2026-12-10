@@ -13,6 +13,9 @@
   "hotkey_selection": "ctrl+alt+x",
   "hotkey_pause": "ctrl+alt+p",
   "hotkey_stop": "ctrl+alt+s",
+  "hotkey_prev": "ctrl+alt+left",
+  "hotkey_next": "ctrl+alt+right",
   "kokoro_provider": "auto",
-  "convert_output_dir": ""
+  "convert_output_dir": "",
+  "convert_merge_mp3": false
 }

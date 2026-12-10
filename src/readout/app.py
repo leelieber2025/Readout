@@ -109,6 +109,7 @@ class App:
         self._model_cancel = threading.Event()
         self._convert_cancel = threading.Event()
         self._converting = False
+        self._convert_status = ""
         self._quitting = False
         self.status = {
             "phonon": "Phonon 31M · loading on first use",
@@ -227,6 +228,14 @@ class App:
         self.speaker.stop()
         self._notify("Stopped", always=False)
 
+    def prev_sentence(self) -> None:
+        if not self.speaker.prev_sentence():
+            self._notify("Nothing is playing", always=False)
+
+    def next_sentence(self) -> None:
+        if not self.speaker.skip_next():
+            self._notify("Reached end of text", always=False)
+
     def _speak(self, text: str) -> None:
         engine_name = self.config.engine
         voice = self.config.voice_for(engine_name)
@@ -336,6 +345,13 @@ class App:
         state = "on" if self.config.notify_on_read else "off"
         self._notify(f"Read notifications: {state}")
 
+    def toggle_merge_mp3(self) -> None:
+        self.config.convert_merge_mp3 = not self.config.convert_merge_mp3
+        self._save()
+        self._update_menu()
+        state = "on" if self.config.convert_merge_mp3 else "off"
+        self._notify(f"Merge chapters into one MP3: {state}")
+
     def _set_busy(self, title: str) -> None:
         icon = self._icon
         if icon is None or self._quitting:
@@ -402,6 +418,7 @@ class App:
                 self._notify("A document conversion is already running")
                 return
             self._converting = True
+            self._convert_status = f"Converting {paths[0].name}..."
             self._convert_cancel = threading.Event()
         self._set_busy(f"ReadOut · Converting {paths[0].name}...")
         self._notify(f"Converting {len(paths)} document(s) to MP3...")
@@ -456,6 +473,7 @@ class App:
                     break
 
                 def progress(filename, index, total, title, path=path):
+                    self._convert_status = f"Converting {path.name} ({index}/{total})"
                     self._set_busy(f"ReadOut · {path.name} {index}/{total}")
 
                 try:
@@ -468,6 +486,7 @@ class App:
                         cancel=self._convert_cancel,
                         progress=progress,
                         output_parent=output_parent,
+                        merge=self.config.convert_merge_mp3,
                     )
                     if self._convert_cancel.is_set():
                         self._notify(f"Conversion cancelled ({len(written)} MP3 file(s) written)")
@@ -481,6 +500,7 @@ class App:
         finally:
             with self._convert_lock:
                 self._converting = False
+                self._convert_status = ""
             self._restore_tray()
 
     def cancel_conversion(self) -> None:
@@ -643,6 +663,11 @@ class App:
 
         def tools_menu():
             yield item(
+                "Open last MP3 folder",
+                lambda icon, _item: self._open_path(Path(self.config.convert_output_dir)),
+                enabled=lambda _item: bool(self.config.convert_output_dir) and Path(self.config.convert_output_dir).is_dir(),
+            )
+            yield item(
                 "Open exports folder",
                 lambda icon, _item: self._open_path(self.exports_dir),
             )
@@ -665,6 +690,16 @@ class App:
             lambda icon, _item: self._menu_action("pause/resume", self.toggle_pause),
         )
         yield item(
+            "Previous sentence",
+            lambda icon, _item: self._menu_action("prev", self.prev_sentence),
+            visible=lambda _item: self.speaker.active,
+        )
+        yield item(
+            "Next sentence",
+            lambda icon, _item: self._menu_action("next", self.next_sentence),
+            visible=lambda _item: self.speaker.active,
+        )
+        yield item(
             "Stop",
             lambda icon, _item: self._menu_action("stop", self.stop),
         )
@@ -677,9 +712,20 @@ class App:
             lambda icon, _item: self._menu_action("convert", self.convert_documents),
         )
         yield item(
+            lambda _item: self._convert_status or "Converting...",
+            None,
+            enabled=False,
+            visible=lambda _item: self._converting,
+        )
+        yield item(
             "Cancel conversion",
             lambda icon, _item: self.cancel_conversion(),
             visible=lambda _item: self._converting,
+        )
+        yield item(
+            "Merge chapters into one MP3",
+            lambda icon, _item: self.toggle_merge_mp3(),
+            checked=lambda _item: self.config.convert_merge_mp3,
         )
         yield pystray.Menu.SEPARATOR
         yield item("Engine", pystray.Menu(engine_menu))
@@ -766,8 +812,12 @@ class App:
             on_clipboard=self.on_clipboard,
             selection_hotkey=self.config.hotkey_selection,
             pause_hotkey=self.config.hotkey_pause,
+            prev_hotkey=self.config.hotkey_prev,
+            next_hotkey=self.config.hotkey_next,
             on_selection=self.read_selection_aloud,
             on_pause=self.toggle_pause,
+            on_prev=self.prev_sentence,
+            on_next=self.next_sentence,
         )
         self._win.start()
         logged_thread(self._preload, name="readout-preload").start()
