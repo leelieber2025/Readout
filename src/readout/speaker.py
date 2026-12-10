@@ -33,6 +33,9 @@ class Speaker:
         self._threads: list[threading.Thread] = []
         self._player: PcmPlayer | None = None
         self._generation = 0
+        self._chunks: list[str] = []
+        self._chunk_index = 0
+        self._session_params: tuple[Engine, str, float] | None = None
         self.active = False
         self.paused = False
         self.last_error: str | None = None
@@ -54,35 +57,76 @@ class Speaker:
         *,
         clean_pdf: bool = True,
     ) -> None:
+        chunks = split_for_speech(text, clean_pdf=clean_pdf)
         with self._op_lock:
-            self._stop_locked()
-            stop = threading.Event()
-            unpaused = threading.Event()
-            unpaused.set()
-            audio_q: queue.Queue[AudioChunk | object] = queue.Queue(maxsize=4)
+            self._start_chunks_locked(chunks, 0, engine, voice, speed)
+
+    def _start_chunks_locked(
+        self,
+        chunks: list[str],
+        start_index: int,
+        engine: Engine,
+        voice: str,
+        speed: float,
+    ) -> None:
+        self._stop_locked()
+        stop = threading.Event()
+        unpaused = threading.Event()
+        unpaused.set()
+        audio_q: queue.Queue[tuple[int, AudioChunk] | object] = queue.Queue(maxsize=4)
+        with self._lock:
+            self._generation += 1
+            generation = self._generation
+            self._stop = stop
+            self._unpaused = unpaused
+            self._chunks = list(chunks)
+            self._chunk_index = start_index
+            self._session_params = (engine, voice, speed)
+            self.active = True
+            self.paused = False
+            self.last_error = None
+        producer = logged_thread(
+            self._produce,
+            name="readout-synth",
+            args=(chunks, start_index, engine, voice, speed, stop, unpaused, audio_q, generation),
+        )
+        consumer = logged_thread(
+            self._consume,
+            name="readout-play",
+            args=(stop, unpaused, audio_q, generation),
+        )
+        with self._lock:
+            self._threads = [producer, consumer]
+        self._emit_state("speaking")
+        producer.start()
+        consumer.start()
+
+    def skip_next(self) -> bool:
+        """Jump to the next sentence while speaking. Returns False if nothing left."""
+        with self._op_lock:
             with self._lock:
-                self._generation += 1
-                generation = self._generation
-                self._stop = stop
-                self._unpaused = unpaused
-                self.active = True
-                self.paused = False
-                self.last_error = None
-            producer = logged_thread(
-                self._produce,
-                name="readout-synth",
-                args=(text, engine, voice, speed, clean_pdf, stop, unpaused, audio_q, generation),
-            )
-            consumer = logged_thread(
-                self._consume,
-                name="readout-play",
-                args=(stop, unpaused, audio_q, generation),
-            )
+                if not self.active or not self._chunks or self._session_params is None:
+                    return False
+                target = self._chunk_index + 1
+                chunks = list(self._chunks)
+                engine, voice, speed = self._session_params
+            if target >= len(chunks):
+                self._stop_locked()
+                return False
+            self._start_chunks_locked(chunks, target, engine, voice, speed)
+            return True
+
+    def prev_sentence(self) -> bool:
+        """Repeat the previous sentence (or restart the first) while speaking."""
+        with self._op_lock:
             with self._lock:
-                self._threads = [producer, consumer]
-            self._emit_state("speaking")
-            producer.start()
-            consumer.start()
+                if not self.active or not self._chunks or self._session_params is None:
+                    return False
+                target = max(0, self._chunk_index - 1)
+                chunks = list(self._chunks)
+                engine, voice, speed = self._session_params
+            self._start_chunks_locked(chunks, target, engine, voice, speed)
+            return True
 
     def pause(self) -> bool:
         with self._lock:
@@ -171,31 +215,36 @@ class Speaker:
 
     def _produce(
         self,
-        text: str,
+        chunks: list[str],
+        start_index: int,
         engine: Engine,
         voice: str,
         speed: float,
-        clean_pdf: bool,
         stop: threading.Event,
         unpaused: threading.Event,
-        audio_q: queue.Queue[AudioChunk | object],
+        audio_q: queue.Queue[tuple[int, AudioChunk] | object],
         generation: int,
     ) -> None:
         logger = get_logger()
         try:
-            chunks = split_for_speech(text, clean_pdf=clean_pdf)
-            if not chunks:
+            if not chunks or start_index >= len(chunks):
                 logger.info("nothing to read")
                 return
-            logger.info("reading %s chunk(s), %s characters", len(chunks), sum(map(len, chunks)))
-            for index, sentence in enumerate(chunks, start=1):
+            logger.info(
+                "reading %s chunk(s) from %s, %s characters",
+                len(chunks),
+                start_index + 1,
+                sum(map(len, chunks[start_index:])),
+            )
+            for idx in range(start_index, len(chunks)):
+                sentence = chunks[idx]
                 if stop.is_set():
                     break
-                logger.info("chunk %s/%s (%s chars)", index, len(chunks), len(sentence))
+                logger.info("chunk %s/%s (%s chars)", idx + 1, len(chunks), len(sentence))
                 for audio in engine.synthesize(sentence, voice, speed, stop):
                     if stop.is_set():
                         break
-                    if not self._put_chunk(audio_q, audio, stop):
+                    if not self._put_chunk(audio_q, (idx, audio), stop):
                         break
                 if stop.is_set():
                     break
@@ -249,8 +298,12 @@ class Speaker:
                     unpaused.wait(timeout=0.05)
                 if stop.is_set():
                     break
-                assert isinstance(item, AudioChunk)
-                player.write(item.samples, item.sample_rate)
+                assert isinstance(item, tuple)
+                idx, chunk = item
+                with self._lock:
+                    if self._generation == generation:
+                        self._chunk_index = idx
+                player.write(chunk.samples, chunk.sample_rate)
         except Exception as exc:
             self.last_error = str(exc)
             logger.exception("playback failed")

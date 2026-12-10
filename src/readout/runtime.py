@@ -21,6 +21,7 @@ def open_engine(home: Path, name: str, kokoro_provider: str = "auto"):
             root / "kokoro" / "kokoro-v1.0.onnx",
             root / "kokoro" / "voices-en.npz",
             preference=kokoro_provider,
+            bench_cache=home / "cache" / "kokoro_bench.json",
         )
     if name == "phonon":
         return PhononEngine(root / "phonon", root / "phonon" / "voices.en.jsonl")

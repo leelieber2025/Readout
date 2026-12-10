@@ -1,16 +1,24 @@
-"""Extract text from PDF, DOCX, TXT, and Markdown."""
+"""Extract text from PDF, DOCX, EPUB, TXT, and Markdown."""
 
 from __future__ import annotations
 
+import posixpath
+import re
+import xml.etree.ElementTree as ET
+import zipfile
+from collections import Counter
+from html.parser import HTMLParser
 from pathlib import Path
 
 from readout.chapters import Chapter, chapters_from_blocks, chapters_from_text
 from readout.chunker import clean_text_for_speech
 from readout.encoding import decode_text
 
+_DIGITS = re.compile(r"\d+")
+
 
 class NoExtractableText(Exception):
-    """Raised when a PDF has no text layer. OCR is not supported."""
+    """Raised when a document has no extractable text layer. OCR is not supported."""
 
 
 def _clean(text: str, clean_pdf: bool) -> str:
@@ -26,12 +34,179 @@ def _finalize_chapters(chapters: list[Chapter], clean_pdf: bool) -> list[Chapter
     return cleaned
 
 
+def strip_repeating_headers_footers(pages: list[str]) -> list[str]:
+    """Remove repeating running headers/footers that appear on >=40% of pages."""
+    if len(pages) < 3:
+        return pages
+
+    def _norm(line: str) -> str:
+        return re.sub(r"\s+", " ", _DIGITS.sub("#", line.strip())).casefold()
+
+    split_pages = [page.replace("\r\n", "\n").replace("\r", "\n").split("\n") for page in pages]
+    top_counts: Counter[str] = Counter()
+    bottom_counts: Counter[str] = Counter()
+    for lines in split_pages:
+        non_empty = [line.strip() for line in lines if line.strip()]
+        if not non_empty:
+            continue
+        first = _norm(non_empty[0])
+        if 2 <= len(first) <= 90:
+            top_counts[first] += 1
+        if len(non_empty) > 1:
+            last = _norm(non_empty[-1])
+            if 2 <= len(last) <= 90:
+                bottom_counts[last] += 1
+
+    threshold = max(3, int(len(pages) * 0.4 + 0.9999))
+    bad_top = {key for key, count in top_counts.items() if count >= threshold}
+    bad_bottom = {key for key, count in bottom_counts.items() if count >= threshold}
+    if not bad_top and not bad_bottom:
+        return pages
+
+    cleaned_pages: list[str] = []
+    for lines in split_pages:
+        indices = [i for i, line in enumerate(lines) if line.strip()]
+        if indices and _norm(lines[indices[0]]) in bad_top:
+            lines[indices[0]] = ""
+        if len(indices) > 1 and _norm(lines[indices[-1]]) in bad_bottom:
+            lines[indices[-1]] = ""
+        cleaned_pages.append("\n".join(lines))
+    return cleaned_pages
+
+
+class _XhtmlTextExtractor(HTMLParser):
+    _BLOCK_TAGS = {"p", "div", "br", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "blockquote"}
+    _SKIP_TAGS = {"script", "style", "head"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._heading_depth = 0
+        self._heading_parts: list[str] = []
+        self._title_depth = 0
+        self._title_parts: list[str] = []
+        self._chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        lowered = tag.lower()
+        if lowered == "title":
+            self._title_depth += 1
+            return
+        if lowered in self._SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth:
+            return
+        if lowered in {"h1", "h2"} and not self._heading_parts:
+            self._heading_depth += 1
+        if lowered in self._BLOCK_TAGS:
+            self._chunks.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        lowered = tag.lower()
+        if lowered == "title":
+            self._title_depth = max(0, self._title_depth - 1)
+            return
+        if lowered in self._SKIP_TAGS:
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if self._skip_depth:
+            return
+        if lowered in {"h1", "h2"} and self._heading_depth > 0:
+            self._heading_depth -= 1
+        if lowered in self._BLOCK_TAGS:
+            self._chunks.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._title_depth > 0:
+            self._title_parts.append(data)
+            return
+        if self._skip_depth:
+            return
+        if self._heading_depth > 0:
+            self._heading_parts.append(data)
+        self._chunks.append(data)
+
+    @property
+    def heading(self) -> str:
+        heading = re.sub(r"\s+", " ", "".join(self._heading_parts)).strip()
+        if heading:
+            return heading
+        return re.sub(r"\s+", " ", "".join(self._title_parts)).strip()
+
+    @property
+    def text(self) -> str:
+        raw = "".join(self._chunks)
+        lines = [re.sub(r"[ \t]+", " ", line).strip() for line in raw.splitlines()]
+        return "\n".join(line for line in lines if line)
+
+
+def _epub_chapters(path: Path, *, clean_pdf: bool) -> list[Chapter]:
+    with zipfile.ZipFile(path, "r") as archive:
+        names = set(archive.namelist())
+        opf_path = ""
+        if "META-INF/container.xml" in names:
+            root = ET.fromstring(archive.read("META-INF/container.xml"))
+            for elem in root.iter():
+                if elem.tag.endswith("rootfile") and elem.attrib.get("full-path"):
+                    opf_path = elem.attrib["full-path"]
+                    break
+        if not opf_path:
+            opf_candidates = [n for n in sorted(names) if n.lower().endswith(".opf")]
+            if not opf_candidates:
+                raise NoExtractableText("no OPF manifest found in EPUB")
+            opf_path = opf_candidates[0]
+        opf_dir = posixpath.dirname(opf_path)
+        opf_root = ET.fromstring(archive.read(opf_path))
+
+        manifest: dict[str, tuple[str, str]] = {}
+        spine_ids: list[str] = []
+        for elem in opf_root.iter():
+            tag = elem.tag.rsplit("}", 1)[-1]
+            if tag == "item":
+                item_id = elem.attrib.get("id", "")
+                href = elem.attrib.get("href", "")
+                media = elem.attrib.get("media-type", "")
+                if item_id and href:
+                    manifest[item_id] = (href, media)
+            elif tag == "itemref":
+                idref = elem.attrib.get("idref", "")
+                if idref:
+                    spine_ids.append(idref)
+
+        chapters: list[Chapter] = []
+        for index, item_id in enumerate(spine_ids, start=1):
+            entry = manifest.get(item_id)
+            if not entry:
+                continue
+            href, media = entry
+            if media and "html" not in media.lower() and "xml" not in media.lower():
+                continue
+            full = posixpath.normpath(posixpath.join(opf_dir, href.split("#", 1)[0]))
+            if full not in names:
+                continue
+            parser = _XhtmlTextExtractor()
+            parser.feed(decode_text(archive.read(full)))
+            text = parser.text.strip()
+            if not text:
+                continue
+            title = parser.heading or f"Section {index}"
+            chapters.append(Chapter(title, text))
+
+    finalized = _finalize_chapters(chapters, clean_pdf)
+    if not finalized:
+        raise NoExtractableText("no extractable text in EPUB")
+    return finalized
+
+
 def chapters_from_path(path: Path, *, clean_pdf: bool = True) -> list[Chapter]:
     suffix = path.suffix.lower()
     if suffix == ".pdf":
         return _pdf_chapters(path, clean_pdf=clean_pdf)
     if suffix == ".docx":
         return _docx_chapters(path, clean_pdf=clean_pdf)
+    if suffix == ".epub":
+        return _epub_chapters(path, clean_pdf=clean_pdf)
     if suffix in {".txt", ".md", ".markdown"}:
         text = decode_text(path.read_bytes())
         chapters = chapters_from_text(text)
@@ -97,6 +272,8 @@ def _pdf_chapters(path: Path, *, clean_pdf: bool) -> list[Chapter]:
                 if text_page is not None:
                     text_page.close()
                 page.close()
+        if clean_pdf:
+            pages = strip_repeating_headers_footers(pages)
         raw = "\n\n".join(pages).strip()
         if not raw:
             raise NoExtractableText("no extractable text (OCR not supported)")

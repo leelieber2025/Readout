@@ -240,7 +240,7 @@ def choose_open_documents() -> list[Path]:
         ofn = OPENFILENAMEW()
         ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
         ofn.lpstrFilter = (
-            "Documents (*.pdf;*.docx;*.txt;*.md)\0*.pdf;*.docx;*.txt;*.md;*.markdown\0"
+            "Documents (*.pdf;*.docx;*.epub;*.txt;*.md)\0*.pdf;*.docx;*.epub;*.txt;*.md;*.markdown\0"
             "All files (*.*)\0*.*\0\0"
         )
         ofn.nFilterIndex = 1
@@ -311,17 +311,25 @@ class WinLoop:
         *,
         selection_hotkey: str = "",
         pause_hotkey: str = "",
+        prev_hotkey: str = "",
+        next_hotkey: str = "",
         on_selection: Callable[[], None] | None = None,
         on_pause: Callable[[], None] | None = None,
+        on_prev: Callable[[], None] | None = None,
+        on_next: Callable[[], None] | None = None,
     ) -> None:
         self.read_hotkey = read_hotkey
         self.stop_hotkey = stop_hotkey
         self.selection_hotkey = selection_hotkey
         self.pause_hotkey = pause_hotkey
+        self.prev_hotkey = prev_hotkey
+        self.next_hotkey = next_hotkey
         self.on_read = on_read
         self.on_stop = on_stop
         self.on_selection = on_selection
         self.on_pause = on_pause
+        self.on_prev = on_prev
+        self.on_next = on_next
         self.on_clipboard = on_clipboard
         self._thread = None
         self._thread_id = 0
@@ -372,6 +380,10 @@ class WinLoop:
                 self._spawn("readout-hotkey-selection", self.on_selection)
             elif ident == 4 and self.on_pause is not None:
                 self._spawn("readout-hotkey-pause", self.on_pause)
+            elif ident == 5 and self.on_prev is not None:
+                self._spawn("readout-hotkey-prev", self.on_prev)
+            elif ident == 6 and self.on_next is not None:
+                self._spawn("readout-hotkey-next", self.on_next)
             return 0
         if msg == WM_CLIPBOARDUPDATE:
             now = time.monotonic()
@@ -467,15 +479,19 @@ class WinLoop:
             (2, self.stop_hotkey),
             (3, self.selection_hotkey),
             (4, self.pause_hotkey),
+            (5, self.prev_hotkey),
+            (6, self.next_hotkey),
         ):
             if spec and self._register(ident, spec):
                 registered.append(ident)
         logger.info(
-            "hotkeys armed read=%s selection=%s pause=%s stop=%s",
+            "hotkeys armed read=%s selection=%s pause=%s stop=%s prev=%s next=%s",
             self.read_hotkey,
             self.selection_hotkey,
             self.pause_hotkey,
             self.stop_hotkey,
+            self.prev_hotkey,
+            self.next_hotkey,
         )
         message = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
