@@ -101,13 +101,21 @@ class Speaker:
         producer.start()
         consumer.start()
 
+    def _active_chunk_index_locked(self) -> int:
+        player = self._player
+        if player is not None:
+            played = getattr(player, "current_chunk_index", None)
+            if isinstance(played, int):
+                return played
+        return self._chunk_index
+
     def skip_next(self) -> bool:
         """Jump to the next sentence while speaking. Returns False if nothing left."""
         with self._op_lock:
             with self._lock:
                 if not self.active or not self._chunks or self._session_params is None:
                     return False
-                target = self._chunk_index + 1
+                target = self._active_chunk_index_locked() + 1
                 chunks = list(self._chunks)
                 engine, voice, speed = self._session_params
             if target >= len(chunks):
@@ -122,7 +130,7 @@ class Speaker:
             with self._lock:
                 if not self.active or not self._chunks or self._session_params is None:
                     return False
-                target = max(0, self._chunk_index - 1)
+                target = max(0, self._active_chunk_index_locked() - 1)
                 chunks = list(self._chunks)
                 engine, voice, speed = self._session_params
             self._start_chunks_locked(chunks, target, engine, voice, speed)
@@ -252,41 +260,31 @@ class Speaker:
             self.last_error = str(exc)
             logger.exception("speech failed")
         finally:
-            # Always wake the consumer so it can close cleanly.
-            while True:
-                try:
-                    audio_q.put_nowait(_SENTINEL)
-                    break
-                except queue.Full:
-                    try:
-                        audio_q.get_nowait()
-                    except queue.Empty:
-                        pass
+            # On normal completion, wait for queue space so no audio chunk is dropped.
+            # On cancel or consumer failure (stop.is_set()), exit immediately without blocking.
+            self._put_chunk(audio_q, _SENTINEL, stop)
 
     def _consume(
         self,
         stop: threading.Event,
         unpaused: threading.Event,
-        audio_q: queue.Queue[AudioChunk | object],
+        audio_q: queue.Queue[tuple[int, AudioChunk] | object],
         generation: int,
     ) -> None:
         logger = get_logger()
-        player = self._player_factory() if self._player_factory else _default_player()
-        with self._lock:
-            if self._generation != generation:
-                stale = True
-            else:
-                stale = False
-                self._player = player
-                if self.paused:
-                    player.pause()
-        if stale:
-            try:
-                player.close()
-            except Exception:
-                logger.exception("stale player close failed")
-            return
+        player: PcmPlayer | None = None
+        stale = False
         try:
+            player = self._player_factory() if self._player_factory else _default_player()
+            with self._lock:
+                if self._generation != generation:
+                    stale = True
+                else:
+                    self._player = player
+                    if self.paused:
+                        player.pause()
+            if stale:
+                return
             while not stop.is_set():
                 try:
                     item = audio_q.get(timeout=0.05)
@@ -303,24 +301,32 @@ class Speaker:
                 with self._lock:
                     if self._generation == generation:
                         self._chunk_index = idx
-                player.write(chunk.samples, chunk.sample_rate)
+                try:
+                    player.write(chunk.samples, chunk.sample_rate, chunk_index=idx)
+                except TypeError:
+                    player.write(chunk.samples, chunk.sample_rate)
         except Exception as exc:
             self.last_error = str(exc)
+            stop.set()
             logger.exception("playback failed")
         finally:
-            try:
-                player.close()
-            except Exception:
-                logger.exception("player close failed")
-            became_idle = False
-            with self._lock:
-                if self._generation == generation:
-                    self.active = False
-                    self.paused = False
-                    self._player = None
-                    became_idle = True
-            if became_idle:
-                self._emit_state("idle")
+            if not stale:
+                stop.set()
+            if player is not None:
+                try:
+                    player.close()
+                except Exception:
+                    logger.exception("player close failed")
+            if not stale:
+                became_idle = False
+                with self._lock:
+                    if self._generation == generation:
+                        self.active = False
+                        self.paused = False
+                        self._player = None
+                        became_idle = True
+                if became_idle:
+                    self._emit_state("idle")
 
 
 def _default_player() -> PcmPlayer:
@@ -337,6 +343,7 @@ def render_to_wav(
     path,
     *,
     clean_pdf: bool = True,
+    max_total: int | None = None,
 ) -> tuple[float, float]:
     """Synthesize every chunk in order and write one WAV. Returns (seconds, rms)."""
     from readout.audio import rms
@@ -344,7 +351,7 @@ def render_to_wav(
     player = MemoryPlayer()
     stop = threading.Event()
     rate = 24000
-    for sentence in split_for_speech(text, clean_pdf=clean_pdf):
+    for sentence in split_for_speech(text, max_total=max_total, clean_pdf=clean_pdf):
         for audio in engine.synthesize(sentence, voice, speed, stop):
             player.write(audio.samples, audio.sample_rate)
             rate = audio.sample_rate

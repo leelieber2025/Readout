@@ -128,6 +128,29 @@ class V130DocumentTests(unittest.TestCase):
         self.assertEqual(len(chapters), 1)
         self.assertIn("Hello PDF World", chapters[0].text)
 
+    def test_long_chapter_over_30k_chars_is_not_truncated(self) -> None:
+        seen_chars = 0
+
+        class CountingEngine:
+            id = "phonon"
+
+            def synthesize(self, text, voice, speed, stop):
+                nonlocal seen_chars
+                seen_chars += len(text)
+                yield AudioChunk(samples=np.zeros(240, dtype=np.float32), sample_rate=24000)
+
+        long_text = ("This is a full sentence for a long chapter. " * 1000).strip()
+        self.assertGreater(len(long_text), 40000)
+        with tempfile.TemporaryDirectory() as tmp:
+            doc = Path(tmp) / "long.txt"
+            doc.write_text(long_text, encoding="utf-8")
+            with mock.patch("readout.mp3encode._make_encoder") as make_enc:
+                enc = SimpleNamespace(encode=lambda b: b"\xff\xfb" + b[:8], flush=lambda: b"")
+                make_enc.return_value = enc
+                written = convert_document(doc, CountingEngine(), "Easton", 1.0)
+        self.assertEqual(len(written), 1)
+        self.assertGreater(seen_chars, 40000)
+
 
 class V130PlaybackAndConfigTests(unittest.TestCase):
     def test_arrow_hotkeys_and_config_fields(self) -> None:

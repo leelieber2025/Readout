@@ -46,6 +46,39 @@ def output_dir_for(source: Path, parent: Path | None = None) -> Path:
     return base / f"{stem} (audio)"
 
 
+def plan_output_dirs(sources: list[Path], parent: Path | None = None) -> dict[Path, Path]:
+    """Assign collision-free output directories for a batch of source documents."""
+    assigned: dict[Path, Path] = {}
+    used: set[str] = set()
+    for source in sources:
+        base = Path(parent) if parent is not None else source.parent
+        stem = safe_title(source.stem)
+        candidate = base / f"{stem} (audio)"
+        key = str(candidate).casefold()
+        if key in used:
+            ext = source.suffix.lstrip(".").lower()
+            if ext:
+                alt = base / f"{stem} ({ext}) (audio)"
+                if str(alt).casefold() not in used:
+                    candidate = alt
+                    key = str(candidate).casefold()
+        counter = 2
+        while key in used:
+            candidate = base / f"{stem} (audio) ({counter})"
+            key = str(candidate).casefold()
+            counter += 1
+        used.add(key)
+        assigned[source] = candidate
+    return assigned
+
+
+def _clear_stale_outputs(folder: Path) -> None:
+    """Remove MP3s and playlist from a previous conversion in ``folder``."""
+    for old in folder.glob("*.mp3"):
+        old.unlink(missing_ok=True)
+    (folder / "playlist.m3u8").unlink(missing_ok=True)
+
+
 def default_output_parent(saved: str | None, sources: list[Path]) -> Path:
     """Last folder the user picked, or the first source file's folder."""
     text = (saved or "").strip()
@@ -108,10 +141,11 @@ def convert_document(
     cancel: threading.Event | None = None,
     progress=None,
     output_parent: Path | None = None,
+    output_dir: Path | None = None,
     merge: bool = False,
     max_chars: int | None = None,
 ) -> list[Path]:
-    """Synthesize ``path`` into MP3 file(s) under ``output_parent``."""
+    """Synthesize ``path`` into MP3 file(s) under ``output_parent`` (or ``output_dir``)."""
     logger = get_logger()
     chapters = chapters_from_path(path, clean_pdf=clean_pdf)
     chapters = [chapter for chapter in chapters if chapter.text.strip()]
@@ -119,8 +153,9 @@ def convert_document(
         raise NoExtractableText("no extractable text (OCR not supported)")
     if max_chars is None:
         max_chars = 480 if getattr(engine, "id", "") == "kokoro" else 320
-    folder = output_dir_for(path, output_parent)
+    folder = Path(output_dir) if output_dir is not None else output_dir_for(path, output_parent)
     folder.mkdir(parents=True, exist_ok=True)
+    _clear_stale_outputs(folder)
     total = len(chapters)
     if merge:
         destination = folder / f"{safe_title(path.stem)}.mp3"
@@ -196,7 +231,7 @@ def _iter_merged_chunks(path: Path, chapters: list[Chapter], engine, voice: str,
 
 def _iter_chapter_chunks(engine, chapter: Chapter, voice: str, speed: float, cancel, *, max_chars: int = 320):
     stop = cancel or threading.Event()
-    for sentence in split_for_speech(chapter.text, max_chars=max_chars, clean_pdf=False):
+    for sentence in split_for_speech(chapter.text, max_chars=max_chars, max_total=None, clean_pdf=False):
         if stop.is_set():
             raise _ConversionCancelled()
         for audio in engine.synthesize(sentence, voice, speed, stop):

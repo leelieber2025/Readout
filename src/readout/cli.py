@@ -46,7 +46,7 @@ def _text_from_args(args) -> str:
 
 def _convert_cli(files: list[str], out: str | None, interactive: bool) -> int:
     from readout.config import save_config
-    from readout.convert import convert_document, default_output_parent
+    from readout.convert import convert_document, default_output_parent, plan_output_dirs
     from readout.documents import NoExtractableText
     from readout.logutil import get_logger
     from readout.models import engine_ready, ensure_models
@@ -86,9 +86,9 @@ def _convert_cli(files: list[str], out: str | None, interactive: bool) -> int:
             return 1
     engine = open_engine(home, config.engine, config.kokoro_provider)
     voice = config.voice_for(config.engine)
+    output_dirs = plan_output_dirs(sources, parent)
     code = 0
-    for raw in files:
-        path = Path(raw)
+    for path in sources:
         try:
             written = convert_document(
                 path,
@@ -97,6 +97,7 @@ def _convert_cli(files: list[str], out: str | None, interactive: bool) -> int:
                 config.speed,
                 clean_pdf=config.clean_pdf_text,
                 output_parent=parent,
+                output_dir=output_dirs[path],
                 merge=config.convert_merge_mp3,
             )
             for item in written:
