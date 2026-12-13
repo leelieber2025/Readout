@@ -100,6 +100,7 @@ class App:
         self.exports_dir = home / "exports"
         self.config = load_config(self.config_path)
         self.speaker = Speaker(on_state_change=self._on_speaker_state)
+        self.speaker.set_repeat(self.config.repeat)
         self._engines: dict = {}
         self._lock = threading.Lock()
         self._exporting = threading.Lock()
@@ -253,6 +254,7 @@ class App:
             voice,
             self.config.speed,
             clean_pdf=self.config.clean_pdf_text,
+            repeat=self.config.repeat,
         )
         self._notify(f"Reading with {engine.label} · {voice}", always=False)
 
@@ -323,6 +325,14 @@ class App:
         self.config.speed = speed
         self._save()
         self._update_menu()
+
+    def toggle_repeat(self) -> None:
+        self.config.repeat = not self.config.repeat
+        self.speaker.set_repeat(self.config.repeat)
+        self._save()
+        self._update_menu()
+        state = "on" if self.config.repeat else "off"
+        self._notify(f"重复: {state}")
 
     def toggle_auto(self) -> None:
         self.config.auto_read_on_copy = not self.config.auto_read_on_copy
@@ -704,6 +714,11 @@ class App:
         yield item(
             "Stop",
             lambda icon, _item: self._menu_action("stop", self.stop),
+        )
+        yield item(
+            "重复",
+            lambda icon, _item: self.toggle_repeat(),
+            checked=lambda _item: self.config.repeat,
         )
         yield item(
             "Export clipboard to WAV...",

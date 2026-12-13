@@ -36,9 +36,19 @@ class Speaker:
         self._chunks: list[str] = []
         self._chunk_index = 0
         self._session_params: tuple[Engine, str, float] | None = None
+        self._repeat = False
         self.active = False
         self.paused = False
         self.last_error: str | None = None
+
+    @property
+    def repeat(self) -> bool:
+        with self._lock:
+            return self._repeat
+
+    def set_repeat(self, enabled: bool) -> None:
+        with self._lock:
+            self._repeat = bool(enabled)
 
     def _emit_state(self, state: str) -> None:
         cb = self._on_state_change
@@ -56,9 +66,13 @@ class Speaker:
         speed: float,
         *,
         clean_pdf: bool = True,
+        repeat: bool | None = None,
     ) -> None:
         chunks = split_for_speech(text, clean_pdf=clean_pdf)
         with self._op_lock:
+            if repeat is not None:
+                with self._lock:
+                    self._repeat = bool(repeat)
             self._start_chunks_locked(chunks, 0, engine, voice, speed)
 
     def _start_chunks_locked(
@@ -118,9 +132,13 @@ class Speaker:
                 target = self._active_chunk_index_locked() + 1
                 chunks = list(self._chunks)
                 engine, voice, speed = self._session_params
+                repeat = self._repeat
             if target >= len(chunks):
-                self._stop_locked()
-                return False
+                if repeat:
+                    target = 0
+                else:
+                    self._stop_locked()
+                    return False
             self._start_chunks_locked(chunks, target, engine, voice, speed)
             return True
 
@@ -244,18 +262,26 @@ class Speaker:
                 start_index + 1,
                 sum(map(len, chunks[start_index:])),
             )
-            for idx in range(start_index, len(chunks)):
-                sentence = chunks[idx]
-                if stop.is_set():
-                    break
-                logger.info("chunk %s/%s (%s chars)", idx + 1, len(chunks), len(sentence))
-                for audio in engine.synthesize(sentence, voice, speed, stop):
+            cur_start = start_index
+            while not stop.is_set():
+                produced_any = False
+                for idx in range(cur_start, len(chunks)):
+                    sentence = chunks[idx]
                     if stop.is_set():
                         break
-                    if not self._put_chunk(audio_q, (idx, audio), stop):
+                    logger.info("chunk %s/%s (%s chars)", idx + 1, len(chunks), len(sentence))
+                    for audio in engine.synthesize(sentence, voice, speed, stop):
+                        if stop.is_set():
+                            break
+                        produced_any = True
+                        if not self._put_chunk(audio_q, (idx, audio), stop):
+                            break
+                    if stop.is_set():
                         break
-                if stop.is_set():
+                if stop.is_set() or not produced_any or not self.repeat:
                     break
+                cur_start = 0
+                logger.info("repeating %s chunk(s)", len(chunks))
         except Exception as exc:
             self.last_error = str(exc)
             logger.exception("speech failed")
