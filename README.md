@@ -81,6 +81,10 @@ python3 build/build_windows.py
 
 Models are licensed under **Apache-2.0** (Phonon 31M from `gradium/phonon-31m-en`, Kokoro-82M v1.0 from `hexgrad/Kokoro-82M`). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
+## Contributors
+
+- [happyman88](https://github.com/happyman88)
+
 ---
 
 ## 中文说明
@@ -120,3 +124,7 @@ ReadOut 是一款免安装的 Windows 10/11（64 位）离线英文朗读与文�
 
 - **Phonon 31M**（默认，CPU 流式生成，延迟最低，需 AVX2）。
 - **Kokoro 82M fp32**（28 个英美音色；`auto` 模式首次加载会自动对比 DirectML 与 CPU 速度并选用更快后端，也可在 **Device** 菜单手动指定 DirectML 或 CPU）。
+
+### 贡献者
+
+- [happyman88](https://github.com/happyman88)
