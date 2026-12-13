@@ -176,7 +176,7 @@ class RepeatMenuTests(unittest.TestCase):
             with mock.patch.dict(sys.modules, {"pystray": fake_pystray}):
                 items = list(app._menu())
 
-            repeat_items = [it for it in items if isinstance(it, FakeMenuItem) and it.text == "重复"]
+            repeat_items = [it for it in items if isinstance(it, FakeMenuItem) and it.text == "Repeat"]
             self.assertEqual(len(repeat_items), 1)
             repeat_item = repeat_items[0]
             checked_fn = repeat_item.kwargs["checked"]
