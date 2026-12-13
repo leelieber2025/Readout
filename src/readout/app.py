@@ -332,7 +332,7 @@ class App:
         self._save()
         self._update_menu()
         state = "on" if self.config.repeat else "off"
-        self._notify(f"重复: {state}")
+        self._notify(f"Repeat: {state}")
 
     def toggle_auto(self) -> None:
         self.config.auto_read_on_copy = not self.config.auto_read_on_copy
@@ -716,7 +716,7 @@ class App:
             lambda icon, _item: self._menu_action("stop", self.stop),
         )
         yield item(
-            "重复",
+            "Repeat",
             lambda icon, _item: self.toggle_repeat(),
             checked=lambda _item: self.config.repeat,
         )
