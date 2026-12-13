@@ -17,5 +17,6 @@
   "hotkey_next": "ctrl+alt+right",
   "kokoro_provider": "auto",
   "convert_output_dir": "",
-  "convert_merge_mp3": false
+  "convert_merge_mp3": false,
+  "repeat": false
 }

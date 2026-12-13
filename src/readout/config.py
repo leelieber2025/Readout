@@ -46,6 +46,7 @@ class Config:
     kokoro_provider: str = "auto"
     convert_output_dir: str = ""
     convert_merge_mp3: bool = False
+    repeat: bool = False
 
     def voice_for(self, engine: str) -> str:
         return self.voices.get(engine) or (
@@ -70,6 +71,7 @@ class Config:
             "kokoro_provider": self.kokoro_provider,
             "convert_output_dir": self.convert_output_dir,
             "convert_merge_mp3": self.convert_merge_mp3,
+            "repeat": self.repeat,
         }
 
 
@@ -135,6 +137,7 @@ def config_from_dict(data: dict) -> Config:
         kokoro_provider=provider,
         convert_output_dir=output_dir.strip(),
         convert_merge_mp3=_parse_bool(data.get("convert_merge_mp3", False), False),
+        repeat=_parse_bool(data.get("repeat", False), False),
     )
 
 
