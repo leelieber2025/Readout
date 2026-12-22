@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import queue
 import threading
 from pathlib import Path
 from typing import Iterator
@@ -154,16 +155,40 @@ class PhononEngine:
         ]
 
     def synthesize(self, text: str, voice: str, speed: float, stop) -> Iterator[AudioChunk]:
-        from readout.runtime import synth_lock
-
         if stop.is_set():
             return
-        with synth_lock:
-            chunks = list(self._synthesize(text, voice, speed, stop))
-        for chunk in chunks:
+        # Stream chunks through an unbounded queue so a worker thread holds
+        # synth_lock only while generating and never stalls on paused playback,
+        # while callers still receive the first chunk immediately.
+        chunk_q: queue.Queue[tuple[str, object]] = queue.Queue()
+
+        def _worker() -> None:
+            from readout.runtime import synth_lock
+
+            try:
+                with synth_lock:
+                    for chunk in self._synthesize(text, voice, speed, stop):
+                        chunk_q.put(("chunk", chunk))
+            except BaseException as exc:
+                chunk_q.put(("error", exc))
+            finally:
+                chunk_q.put(("done", None))
+
+        worker = threading.Thread(target=_worker, name="readout-phonon-synth", daemon=True)
+        worker.start()
+        while True:
             if stop.is_set():
                 return
-            yield chunk
+            try:
+                kind, payload = chunk_q.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if kind == "chunk":
+                yield payload  # type: ignore[misc]
+            elif kind == "error":
+                raise payload  # type: ignore[misc]
+            else:
+                return
 
     def _synthesize(self, text: str, voice: str, speed: float, stop) -> Iterator[AudioChunk]:
         if stop.is_set():

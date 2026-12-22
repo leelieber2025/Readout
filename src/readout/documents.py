@@ -23,8 +23,19 @@ class NoExtractableText(Exception):
     """Raised when a document has no extractable text layer. OCR is not supported."""
 
 
-def _clean(text: str, clean_pdf: bool, *, strip_page_numbers: bool = False) -> str:
-    return clean_text_for_speech(text, clean_pdf=clean_pdf, strip_page_numbers=strip_page_numbers)
+def _clean(
+    text: str,
+    clean_pdf: bool,
+    *,
+    strip_page_numbers: bool = False,
+    clean_markdown: bool = False,
+) -> str:
+    return clean_text_for_speech(
+        text,
+        clean_pdf=clean_pdf,
+        strip_page_numbers=strip_page_numbers,
+        clean_markdown=clean_markdown,
+    )
 
 
 def _finalize_chapters(
@@ -32,10 +43,16 @@ def _finalize_chapters(
     clean_pdf: bool,
     *,
     strip_page_numbers: bool = False,
+    clean_markdown: bool = False,
 ) -> list[Chapter]:
     cleaned: list[Chapter] = []
     for chapter in chapters:
-        text = _clean(chapter.text, clean_pdf, strip_page_numbers=strip_page_numbers)
+        text = _clean(
+            chapter.text,
+            clean_pdf,
+            strip_page_numbers=strip_page_numbers,
+            clean_markdown=clean_markdown,
+        )
         if text.strip():
             cleaned.append(Chapter(chapter.title, text))
     return cleaned
@@ -237,7 +254,11 @@ def chapters_from_path(path: Path, *, clean_pdf: bool = True) -> list[Chapter]:
     if suffix in {".txt", ".md", ".markdown"}:
         text = decode_text(path.read_bytes())
         chapters = chapters_from_text(text)
-        return _finalize_chapters(chapters, clean_pdf)
+        return _finalize_chapters(
+            chapters,
+            clean_pdf,
+            clean_markdown=suffix in {".md", ".markdown"},
+        )
     raise ValueError(f"unsupported document type: {path.suffix}")
 
 

@@ -125,6 +125,7 @@ def clean_text_for_speech(
     *,
     clean_pdf: bool = True,
     strip_page_numbers: bool | None = None,
+    clean_markdown: bool = False,
 ) -> str:
     """Normalize text for TTS, optionally repairing PDF line breaks and noise."""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -151,7 +152,8 @@ def clean_text_for_speech(
         if not current_lines:
             return
         paragraph = " ".join(current_lines)
-        paragraph = _clean_markdown_inline(paragraph)
+        if clean_markdown:
+            paragraph = _clean_markdown_inline(paragraph)
         paragraph = _URL.sub(_strip_url, paragraph)
         paragraph = _CITATION.sub(_strip_citation, paragraph)
         paragraph = _SPACE.sub(" ", paragraph).strip()
@@ -164,28 +166,29 @@ def clean_text_for_speech(
         if not line:
             _flush()
             continue
-        if _MD_TABLE_SEP.match(line) or _MD_HR.match(line):
+        if clean_markdown and (_MD_TABLE_SEP.match(line) or _MD_HR.match(line)):
             _flush()
             continue
         if do_strip_pages and has_prose_lines and _is_standalone_page_number(line):
             continue
-        table_row = _clean_markdown_table_row(line)
-        if table_row is not None:
-            _flush()
-            if table_row:
-                current_lines.append(table_row)
+        if clean_markdown:
+            table_row = _clean_markdown_table_row(line)
+            if table_row is not None:
                 _flush()
-            continue
-        if _MD_HEADING_PREFIX.match(line):
-            _flush()
-            current_lines.append(_MD_HEADING_PREFIX.sub("", line).strip())
-            _flush()
-            continue
-        if _MD_BLOCKQUOTE.match(line):
-            line = _MD_BLOCKQUOTE.sub("", line).strip()
-            if not line:
+                if table_row:
+                    current_lines.append(table_row)
+                    _flush()
+                continue
+            if _MD_HEADING_PREFIX.match(line):
+                _flush()
+                current_lines.append(_MD_HEADING_PREFIX.sub("", line).strip())
                 _flush()
                 continue
+            if _MD_BLOCKQUOTE.match(line):
+                line = _MD_BLOCKQUOTE.sub("", line).strip()
+                if not line:
+                    _flush()
+                    continue
         if _LIST_ITEM.match(line):
             _flush()
             current_lines.append(line)

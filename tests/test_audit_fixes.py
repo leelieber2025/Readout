@@ -82,15 +82,33 @@ class HighPriorityFixTests(unittest.TestCase):
 
         book = "PART ONE\n\nChapter 1\nBody text here.\n"
         chapters2 = chapters_from_text(book)
-        self.assertEqual([c.title for c in chapters2], ["PART ONE", "Chapter 1"])
-        self.assertEqual(chapters2[0].text, "PART ONE")
-        self.assertIn("Chapter 1", chapters2[1].text)
-        self.assertIn("Body text here.", chapters2[1].text)
+        self.assertEqual([c.title for c in chapters2], ["Chapter 1"])
+        self.assertEqual(chapters2[0].text, "PART ONE\n\nChapter 1\n\nBody text here.")
+
+        toc_book = (
+            "Chapter 1 The Boy\n"
+            "Chapter 2 The Girl\n"
+            "Chapter 3 The End\n\n"
+            "Chapter 1 The Boy\n"
+            "Once upon a time.\n\n"
+            "Chapter 2 The Girl\n"
+            "Then came dawn.\n"
+        )
+        toc_chapters = chapters_from_text(toc_book)
+        self.assertEqual(
+            [c.title for c in toc_chapters],
+            ["Table of Contents", "Chapter 1 The Boy", "Chapter 2 The Girl"],
+        )
+        self.assertIn("Chapter 3 The End", toc_chapters[0].text)
+
+        caps_book = "FBI AND NASA REPORT\nFindings follow.\n"
+        caps_chapters = chapters_from_text(caps_book)
+        self.assertEqual(caps_chapters[0].title, "Fbi And Nasa Report")
+        self.assertTrue(caps_chapters[0].text.startswith("FBI AND NASA REPORT\n\n"))
 
         docx_chapters = chapters_from_blocks([("Heading 1", "PART ONE"), ("Heading 2", "Ch 1"), ("Normal", "Body.")])
-        self.assertEqual([c.title for c in docx_chapters], ["PART ONE", "Ch 1"])
-        self.assertEqual(docx_chapters[0].text, "PART ONE")
-        self.assertEqual(docx_chapters[1].text, "Ch 1\n\nBody.")
+        self.assertEqual([c.title for c in docx_chapters], ["Ch 1"])
+        self.assertEqual(docx_chapters[0].text, "PART ONE\n\nCh 1\n\nBody.")
 
     def test_locked_mp3_rolls_back_and_saves_new_audio_to_fallback_folder(self) -> None:
         class GoodEngine:
@@ -172,18 +190,21 @@ class HighPriorityFixTests(unittest.TestCase):
 
 
 class MediumPriorityFixTests(unittest.TestCase):
-    def test_phonon_releases_synth_lock_before_yielding(self) -> None:
+    def test_phonon_streams_immediately_and_releases_synth_lock_while_paused(self) -> None:
         engine = PhononEngine(Path("/tmp/fake-phonon"))
+        allow_second = threading.Event()
+        worker_done = threading.Event()
 
         class FakeStream:
             sample_rate = 24000
 
             def __iter__(self):
                 yield np.zeros(120, dtype=np.float32)
+                allow_second.wait(timeout=2.0)
                 yield np.zeros(120, dtype=np.float32)
 
             def close(self):
-                pass
+                worker_done.set()
 
         class FakeTTS:
             def set_conditions(self, cond):
@@ -195,15 +216,28 @@ class MediumPriorityFixTests(unittest.TestCase):
         engine._tts = FakeTTS()
         stop = threading.Event()
         gen = engine.synthesize("Hello.", "Easton", 1.0, stop)
+        # First chunk arrives immediately BEFORE second chunk is produced (streaming preserved!).
         first = next(gen)
         self.assertEqual(first.sample_rate, 24000)
-        # While consumer is paused mid-generator, synth_lock MUST be free for conversion!
-        acquired = synth_lock.acquire(blocking=False)
+        self.assertFalse(worker_done.is_set())
+        # Let worker finish synthesizing into the unbounded queue while consumer stays paused.
+        allow_second.set()
+        self.assertTrue(worker_done.wait(timeout=2.0))
+        # Give worker a moment to exit the `with synth_lock:` block.
+        deadline = time.monotonic() + 1.0
+        acquired = False
+        while time.monotonic() < deadline:
+            if synth_lock.acquire(blocking=False):
+                acquired = True
+                break
+            time.sleep(0.01)
         try:
             self.assertTrue(acquired)
         finally:
             if acquired:
                 synth_lock.release()
+        second = next(gen)
+        self.assertEqual(second.sample_rate, 24000)
         gen.close()
 
     def test_epub_paragraphs_do_not_merge_and_1984_preserved(self) -> None:
@@ -259,7 +293,13 @@ class MediumPriorityFixTests(unittest.TestCase):
         self.assertTrue(seen_end.wait(timeout=5.0))
         speaker.stop()
 
-    def test_cancel_conversion_preserves_completed_chapters(self) -> None:
+    def test_cancel_conversion_preserves_completed_chapters_and_old_folder(self) -> None:
+        class GoodEngine:
+            id = "phonon"
+
+            def synthesize(self, text, voice, speed, stop):
+                yield AudioChunk(samples=np.zeros(240, dtype=np.float32), sample_rate=24000)
+
         cancel = threading.Event()
 
         class CancelOnThirdEngine:
@@ -275,11 +315,23 @@ class MediumPriorityFixTests(unittest.TestCase):
             doc = Path(tmp) / "book.txt"
             doc.write_text("# One\nAlpha.\n\n# Two\nBeta.\n\n# Three\nGamma.\n", encoding="utf-8")
             with mock.patch("readout.mp3encode._make_encoder") as make_enc:
-                enc = SimpleNamespace(encode=lambda b: b"\xff\xfb" + b[:8], flush=lambda: b"")
+                enc = SimpleNamespace(encode=lambda b: b"\xff\xfbOLD" + b[:5], flush=lambda: b"")
                 make_enc.return_value = enc
-                written = convert_document(doc, CancelOnThirdEngine(), "Easton", 1.0, cancel=cancel)
-            self.assertEqual(len(written), 2)
-            self.assertTrue(all(p.is_file() for p in written))
+                initial = convert_document(doc, GoodEngine(), "Easton", 1.0)
+            self.assertEqual(len(initial), 3)
+            old_bytes = [p.read_bytes() for p in initial]
+            old_playlist = (initial[0].parent / "playlist.m3u8").read_text(encoding="utf-8")
+
+            # Re-converting and cancelling on chapter 3 must NOT touch the existing 3-chapter folder.
+            with mock.patch("readout.mp3encode._make_encoder") as make_enc:
+                enc = SimpleNamespace(encode=lambda b: b"\xff\xfbNEW" + b[:5], flush=lambda: b"")
+                make_enc.return_value = enc
+                partial = convert_document(doc, CancelOnThirdEngine(), "Easton", 1.0, cancel=cancel)
+            self.assertEqual(len(partial), 2)
+            self.assertNotEqual(partial[0].parent, initial[0].parent)
+            self.assertIn("(partial)", partial[0].parent.name)
+            self.assertEqual([p.read_bytes() for p in initial], old_bytes)
+            self.assertEqual((initial[0].parent / "playlist.m3u8").read_text(encoding="utf-8"), old_playlist)
 
     def test_build_script_does_not_package_config_json(self) -> None:
         build_src = (ROOT / "build" / "build_windows.py").read_text(encoding="utf-8")
@@ -299,7 +351,7 @@ class MediumPriorityFixTests(unittest.TestCase):
             (manifest_dir / ".readout-manifest.json").write_bytes(b"\x80\x81\xff")
             self.assertIsNone(_read_manifest(manifest_dir))
 
-    def test_markdown_symbols_cleaned_for_speech(self) -> None:
+    def test_markdown_symbols_cleaned_only_for_markdown(self) -> None:
         md = (
             "Read **important** *notes* in [the docs](https://example.com) "
             "and `run_cmd` with snake_case.\n\n"
@@ -307,13 +359,19 @@ class MediumPriorityFixTests(unittest.TestCase):
             "| --- | --- |\n"
             "| Alice | Admin |\n"
         )
-        cleaned = clean_text_for_speech(md, clean_pdf=True)
+        cleaned = clean_text_for_speech(md, clean_pdf=True, clean_markdown=True)
         self.assertIn("Read important notes in the docs and run_cmd with snake_case.", cleaned)
         self.assertNotIn("**", cleaned)
         self.assertNotIn("[the docs]", cleaned)
         self.assertNotIn("|", cleaned)
         self.assertIn("Name — Role", cleaned)
         self.assertIn("Alice — Admin", cleaned)
+
+        # Plain text / clipboard / PDF must NOT be mangled by Markdown rules.
+        plain = "P(A|B) is not P(B|A).\n\n> 50 mg per day."
+        plain_cleaned = clean_text_for_speech(plain, clean_pdf=True, clean_markdown=False)
+        self.assertIn("P(A|B) is not P(B|A).", plain_cleaned)
+        self.assertIn("> 50 mg per day.", plain_cleaned)
 
     def test_speed_menu_formats_115_correctly(self) -> None:
         labels = [f"{s:g}×" if s != 1.0 else "1× (normal)" for s in SPEED_PRESETS]
@@ -414,6 +472,33 @@ class ImprovementTests(unittest.TestCase):
             app._on_hotkey_failed(["ctrl+alt+r"])
             self.assertEqual(len(notices), 1)
             self.assertIn("ctrl+alt+r", notices[0])
+
+    def test_switching_engine_during_download_queues_next_engine(self) -> None:
+        started_phonon = threading.Event()
+        release_phonon = threading.Event()
+        calls: list[tuple[str, ...] | None] = []
+
+        def fake_ensure(home, progress, cancel, *, force=False, engines=None):
+            calls.append(tuple(engines) if engines is not None else None)
+            if engines and "phonon" in engines:
+                started_phonon.set()
+                release_phonon.wait(timeout=2.0)
+            return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = App(Path(tmp))
+            app._notify = lambda msg, always=True: None  # type: ignore[method-assign]
+            with mock.patch("readout.models.ensure_models", side_effect=fake_ensure), mock.patch(
+                "readout.models.status_lines", return_value=["Phonon 31M: ready", "Kokoro 82M fp32: ready"]
+            ):
+                t = threading.Thread(target=lambda: app._download_models(engines=("phonon",)))
+                t.start()
+                self.assertTrue(started_phonon.wait(timeout=2.0))
+                # Request Kokoro while Phonon is still downloading.
+                app._download_models(engines=("kokoro",))
+                release_phonon.set()
+                t.join(timeout=3.0)
+            self.assertEqual(calls, [("phonon",), ("kokoro",)])
 
 
 if __name__ == "__main__":

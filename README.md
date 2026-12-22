@@ -12,7 +12,7 @@ A portable Windows 10/11 (64-bit) offline English text-to-speech tray app and do
 
 1. Download and unzip `ReadOut-1.3.3-win-x64.zip` to a short folder path (for example `C:\Tools\ReadOut`).
 2. Double-click `ReadOut.exe` (or `ReadOut.vbs` if Windows SmartScreen prompts).
-3. On first launch, ReadOut downloads and verifies the speech models (~400 MB) into `models/`. Progress appears on the tray icon tooltip and in `readout.log`. After that, everything works offline.
+3. On first launch, ReadOut downloads and verifies the default Phonon 31M model (~75 MB) into `models/`. Progress appears on the tray icon tooltip and in `readout.log`. Switching to Kokoro 82M downloads its weights (~354 MB) on demand. After download, both engines work fully offline.
 4. Copy any English text and press **Ctrl+Alt+R** to listen.
 
 If the tray icon does not appear, run `ReadOut-debug.bat` to view console output and `readout.log`.
@@ -95,7 +95,7 @@ ReadOut 是一款免安装的 Windows 10/11（64 位）离线英文朗读与文�
 
 1. 解压 `ReadOut-1.3.3-win-x64.zip` 到较短路径（如 `C:\Tools\ReadOut`）。
 2. 双击 `ReadOut.exe`（若 SmartScreen 拦截，点「更多信息 → 仍要运行」或双击 `ReadOut.vbs`）。
-3. 首次启动会自动下载并校验语音模型（约 400 MB）到 `models/`，托盘提示进度，完成后即可完全离线使用。
+3. 首次启动会自动下载并校验默认的 Phonon 31M 模型（约 75 MB）到 `models/`，托盘提示进度；切换到 Kokoro 82M 时会按需下载其模型（约 354 MB）。下载完成后均可完全离线使用。
 4. 复制英文文本后按 **Ctrl+Alt+R** 即可朗读。如遇启动异常，运行 `ReadOut-debug.bat` 查看日志 `readout.log`。
 
 ### 快捷键

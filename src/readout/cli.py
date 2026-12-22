@@ -120,7 +120,7 @@ def _convert_cli(files: list[str], out: str | None, interactive: bool) -> int:
             if not engine_ready(home, config.engine):
                 logger.error("engine %s is not ready for conversion", config.engine)
                 errors.append(f"{config.engine} model is not ready: {exc}")
-                return 1
+                return 0 if interactive else 1
         engine = open_engine(home, config.engine, config.kokoro_provider)
         voice = config.voice_for(config.engine)
         output_dirs = plan_output_dirs(sources, parent)
@@ -158,7 +158,9 @@ def _convert_cli(files: list[str], out: str | None, interactive: bool) -> int:
                 print(f"{path.name}: {exc}", file=sys.stderr)
                 errors.append(f"{path.name}: {exc}")
                 code = 1
-        return code
+        # Interactive drag-and-drop already presents errors in _show_drop_summary;
+        # return 0 so ReadOut.exe does not pop up a second failure dialog.
+        return 0 if interactive else code
     finally:
         if progress_icon is not None:
             try:

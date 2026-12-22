@@ -188,6 +188,18 @@ def _fallback_output_dir(folder: Path) -> Path:
         counter += 1
 
 
+def _partial_output_dir(folder: Path) -> Path:
+    candidate = folder.parent / f"{folder.name} (partial)"
+    if not candidate.exists():
+        return candidate
+    counter = 2
+    while True:
+        candidate = folder.parent / f"{folder.name} (partial {counter})"
+        if not candidate.exists():
+            return candidate
+        counter += 1
+
+
 def _commit_to_fresh_folder(folder: Path, source: Path, staged_files: list[Path]) -> list[Path]:
     folder.mkdir(parents=True, exist_ok=True)
     final_mp3s: list[Path] = []
@@ -356,7 +368,15 @@ def convert_document(
         staged_all = list(staged_mp3s)
         if len(staged_mp3s) > 1:
             staged_all.append(_write_playlist(stage, staged_mp3s))
-        committed = _commit_staged_outputs(stage, folder, path, staged_all, partial=cancelled)
+        target_folder = folder
+        if cancelled and folder.exists() and any(folder.glob("*.mp3")):
+            # Preserve an existing complete conversion untouched by saving partial
+            # cancelled outputs into a separate folder.
+            target_folder = _partial_output_dir(folder)
+            logger.info("saving partial cancelled output to %s", target_folder)
+            committed = _commit_to_fresh_folder(target_folder, path, staged_all)
+        else:
+            committed = _commit_staged_outputs(stage, target_folder, path, staged_all, partial=cancelled)
         for item in committed:
             logger.info("wrote %s", item)
         return committed

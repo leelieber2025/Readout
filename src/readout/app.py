@@ -109,6 +109,8 @@ class App:
         self._lock = threading.Lock()
         self._exporting = threading.Lock()
         self._models_lock = threading.Lock()
+        self._pending_models_lock = threading.Lock()
+        self._pending_download_engines: set[str] = set()
         self._convert_lock = threading.Lock()
         self._model_lines = ["Phonon 31M: not checked", "Kokoro 82M fp32: not checked"]
         self._model_cancel = threading.Event()
@@ -423,7 +425,12 @@ class App:
         engines: tuple[str, ...] | list[str] | None = None,
     ) -> None:
         if not self._models_lock.acquire(blocking=False):
-            self._notify("A model download or import is already in progress")
+            if engines is not None:
+                with self._pending_models_lock:
+                    self._pending_download_engines.update(engines)
+                self._notify("Queued model download after current download finishes")
+            else:
+                self._notify("A model download or import is already in progress")
             return
         from readout.models import ensure_models
 
@@ -446,6 +453,7 @@ class App:
             # Update tooltip only so an open tray menu is not closed mid-download.
             self._set_busy(f"ReadOut · {name} {pct}%", update_menu=False)
 
+        next_engines: tuple[str, ...] = ()
         try:
             changed = ensure_models(
                 self.home,
@@ -460,8 +468,14 @@ class App:
             get_logger().exception("model download failed")
             self._notify(f"Model download failed: {exc}")
         finally:
+            with self._pending_models_lock:
+                if self._pending_download_engines and not self._quitting and not self._model_cancel.is_set():
+                    next_engines = tuple(sorted(self._pending_download_engines))
+                    self._pending_download_engines.clear()
             self._models_lock.release()
             self._refresh_model_status()
+        if next_engines:
+            self._download_models(force=False, engines=next_engines)
 
     def _import_models(self) -> None:
         if not self._models_lock.acquire(blocking=False):
@@ -841,7 +855,10 @@ class App:
                 yield item(line, None, enabled=False)
             yield item(
                 "Re-download / repair",
-                lambda icon, _item: self._async("readout-models", lambda: self._download_models(True)),
+                lambda icon, _item: self._async(
+                    "readout-models",
+                    lambda: self._download_models(True, engines=(self.config.engine,)),
+                ),
             )
             yield item(
                 "Import model files from folder...",
