@@ -8,6 +8,7 @@ import gc
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 
 from readout import __version__
@@ -99,7 +100,10 @@ class App:
         self.config_path = home / "config.json"
         self.exports_dir = home / "exports"
         self.config = load_config(self.config_path)
-        self.speaker = Speaker(on_state_change=self._on_speaker_state)
+        self.speaker = Speaker(
+            on_state_change=self._on_speaker_state,
+            on_error=self._on_speaker_error,
+        )
         self.speaker.set_repeat(self.config.repeat)
         self._engines: dict = {}
         self._lock = threading.Lock()
@@ -109,6 +113,7 @@ class App:
         self._model_lines = ["Phonon 31M: not checked", "Kokoro 82M fp32: not checked"]
         self._model_cancel = threading.Event()
         self._convert_cancel = threading.Event()
+        self._convert_thread: threading.Thread | None = None
         self._converting = False
         self._convert_status = ""
         self._quitting = False
@@ -237,9 +242,35 @@ class App:
         if not self.speaker.skip_next():
             self._notify("Reached end of text", always=False)
 
+    def _on_speaker_error(self, message: str) -> None:
+        self._notify(f"Read failed: {message}", always=True)
+
+    def _on_hotkey_failed(self, failed: list[str]) -> None:
+        # Wait briefly for the tray icon to initialize so the notification is visible.
+        for _ in range(40):
+            if self._icon is not None or self._quitting:
+                break
+            time.sleep(0.1)
+        if self._quitting:
+            return
+        keys = ", ".join(failed)
+        self._notify(
+            f"Hotkey conflict ({keys}). Another app may be using it; edit config.json and restart.",
+            always=True,
+        )
+
     def _speak(self, text: str) -> None:
+        from readout.models import engine_ready
+
         engine_name = self.config.engine
         voice = self.config.voice_for(engine_name)
+        if not engine_ready(self.home, engine_name):
+            if self._models_lock.locked():
+                self._notify(f"Downloading {engine_name} model, please wait...")
+            else:
+                self._notify(f"{engine_name} model is not ready. Downloading now...")
+                self._async("readout-models", lambda: self._download_models(engines=(engine_name,)))
+            return
         try:
             engine = self.engine(engine_name)
         except Exception as exc:
@@ -302,6 +333,8 @@ class App:
         self._speak(cleaned)
 
     def set_engine(self, name: str) -> None:
+        from readout.models import engine_ready
+
         if name == self.config.engine:
             return
         self.speaker.stop()
@@ -314,7 +347,11 @@ class App:
                     self._engines.pop(key, None)
         gc.collect()
         self._update_menu()
-        self._notify(f"Engine: {name}")
+        if not engine_ready(self.home, name):
+            self._notify(f"Engine: {name} (downloading model...)")
+            self._async(f"readout-models-{name}", lambda: self._download_models(engines=(name,)))
+        else:
+            self._notify(f"Engine: {name}")
 
     def set_voice(self, voice: str) -> None:
         self.config.voices[self.config.engine] = voice
@@ -362,13 +399,14 @@ class App:
         state = "on" if self.config.convert_merge_mp3 else "off"
         self._notify(f"Merge chapters into one MP3: {state}")
 
-    def _set_busy(self, title: str) -> None:
+    def _set_busy(self, title: str, *, update_menu: bool = True) -> None:
         icon = self._icon
         if icon is None or self._quitting:
             return
         try:
             icon.title = title[:127]
-            icon.update_menu()
+            if update_menu:
+                icon.update_menu()
         except Exception:
             pass
 
@@ -378,18 +416,44 @@ class App:
         self._model_lines = status_lines(self.home)
         self._restore_tray()
 
-    def _download_models(self, force: bool = False) -> None:
+    def _download_models(
+        self,
+        force: bool = False,
+        *,
+        engines: tuple[str, ...] | list[str] | None = None,
+    ) -> None:
         if not self._models_lock.acquire(blocking=False):
             self._notify("A model download or import is already in progress")
             return
         from readout.models import ensure_models
 
+        last_update = {"at": 0.0, "pct": -1, "name": ""}
+
         def progress(name: str, done: int, total: int) -> None:
             pct = int(done * 100 / total) if total else 0
-            self._set_busy(f"ReadOut · {name} {pct}%")
+            now = time.monotonic()
+            if (
+                name == last_update["name"]
+                and pct == last_update["pct"]
+                and (now - last_update["at"]) < 0.5
+            ):
+                return
+            if pct < 100 and (now - last_update["at"]) < 0.5 and name == last_update["name"]:
+                return
+            last_update["at"] = now
+            last_update["pct"] = pct
+            last_update["name"] = name
+            # Update tooltip only so an open tray menu is not closed mid-download.
+            self._set_busy(f"ReadOut · {name} {pct}%", update_menu=False)
 
         try:
-            changed = ensure_models(self.home, progress, self._model_cancel, force=force)
+            changed = ensure_models(
+                self.home,
+                progress,
+                self._model_cancel,
+                force=force,
+                engines=engines,
+            )
             if changed:
                 self._notify("Models are ready")
         except Exception as exc:
@@ -432,10 +496,13 @@ class App:
             self._convert_cancel = threading.Event()
         self._set_busy(f"ReadOut · Converting {paths[0].name}...")
         self._notify(f"Converting {len(paths)} document(s) to MP3...")
-        self._async(
-            "readout-convert",
+        thread = logged_thread(
             lambda: self._convert_worker(list(paths), output_parent),
+            name="readout-convert",
         )
+        with self._convert_lock:
+            self._convert_thread = thread
+        thread.start()
 
     def convert_documents(self) -> None:
         from readout.convert import default_output_parent
@@ -513,6 +580,7 @@ class App:
             with self._convert_lock:
                 self._converting = False
                 self._convert_status = ""
+                self._convert_thread = None
             self._restore_tray()
 
     def cancel_conversion(self) -> None:
@@ -556,7 +624,7 @@ class App:
         except OSError:
             logger.exception("could not refresh the Windows Run key")
         try:
-            self._download_models(force=False)
+            self._download_models(force=False, engines=(self.config.engine,))
         except Exception:
             logger.exception("startup model download failed")
         try:
@@ -645,7 +713,7 @@ class App:
 
         def speed_menu():
             for speed in SPEED_PRESETS:
-                label = f"{speed:.2g}×" if speed != 1.0 else "1× (normal)"
+                label = f"{speed:g}×" if speed != 1.0 else "1× (normal)"
                 yield item(
                     label,
                     choose(self.set_speed, speed),
@@ -810,6 +878,10 @@ class App:
         self._convert_cancel.set()
         self._model_cancel.set()
         self.speaker.stop()
+        with self._convert_lock:
+            convert_thread = self._convert_thread
+        if convert_thread is not None and convert_thread.is_alive():
+            convert_thread.join(timeout=5.0)
         if self._win is not None:
             self._win.close()
         icon.stop()
@@ -835,6 +907,7 @@ class App:
             on_pause=self.toggle_pause,
             on_prev=self.prev_sentence,
             on_next=self.next_sentence,
+            on_hotkey_failed=self._on_hotkey_failed,
         )
         self._win.start()
         logged_thread(self._preload, name="readout-preload").start()

@@ -49,14 +49,28 @@ _LIGATURES = str.maketrans(
         "\u00a0": " ",
         "\u200b": "",
         "\u00ad": "",
+        "\x02": "",
     }
 )
-_PDF_HYPHEN_BREAK = re.compile(r"([A-Za-z]{2,})-[ \t]*\n[ \t]*([a-z]{2,})")
+_PDF_STX_BREAK = re.compile(r"([A-Za-z]{2,})\x02[ \t]*\n?[ \t]*([a-z]{2,})")
+_PDF_HYPHEN_BREAK = re.compile(r"([A-Za-z]{2,})[-\u2010\u00ad][ \t]*\n[ \t]*([a-z]{2,})")
 _URL = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 _URL_TRAILING = ".!?;:,)]"
 _CITATION = re.compile(r"\s*\[\s*\d+(?:\s*[-–,]\s*\d+)*\s*\]")
 _LIST_ITEM = re.compile(r"^(?:[-*•◦▪‣]|\d+[.)]|[A-Za-z][.)])\s+")
 _STANDALONE_PAGE_NUM = re.compile(r"^\d{1,4}$")
+_MD_TABLE_SEP = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
+_MD_HR = re.compile(r"^\s*([-*_])(?:\s*\1){2,}\s*$")
+_MD_HEADING_PREFIX = re.compile(r"^#{1,6}\s+")
+_MD_BLOCKQUOTE = re.compile(r"^>\s?")
+_MD_IMAGE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
+_MD_LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
+_MD_CODE = re.compile(r"`([^`\n]+)`")
+_MD_BOLD_STAR = re.compile(r"\*\*([^\n*]+?)\*\*")
+_MD_BOLD_UNDER = re.compile(r"(?<!\w)__([^\n_]+?)__(?!\w)")
+_MD_STRIKE = re.compile(r"~~([^\n~]+?)~~")
+_MD_ITALIC_STAR = re.compile(r"(?<!\w)\*([^\s*][^\n*]*?[^\s*]|[^\s*])\*(?!\w)")
+_MD_ITALIC_UNDER = re.compile(r"(?<!\w)_([^\s_][^\n_]*?[^\s_]|[^\s_])_(?!\w)")
 _CLOSERS = "\"'”’)]"
 
 
@@ -74,17 +88,57 @@ def _strip_citation(match: re.Match[str]) -> str:
     return ""
 
 
-def clean_text_for_speech(text: str, *, clean_pdf: bool = True) -> str:
+def _is_standalone_page_number(line: str) -> bool:
+    if not _STANDALONE_PAGE_NUM.match(line):
+        return False
+    # Preserve likely 4-digit years (e.g. "1984", "2024") rather than stripping them as page numbers.
+    value = int(line)
+    if 1900 <= value <= 2099:
+        return False
+    return True
+
+
+def _clean_markdown_inline(text: str) -> str:
+    text = _MD_IMAGE.sub(r"\1", text)
+    text = _MD_LINK.sub(r"\1", text)
+    text = _MD_CODE.sub(r"\1", text)
+    text = _MD_BOLD_STAR.sub(r"\1", text)
+    text = _MD_BOLD_UNDER.sub(r"\1", text)
+    text = _MD_STRIKE.sub(r"\1", text)
+    text = _MD_ITALIC_STAR.sub(r"\1", text)
+    text = _MD_ITALIC_UNDER.sub(r"\1", text)
+    return text
+
+
+def _clean_markdown_table_row(line: str) -> str | None:
+    if "|" not in line:
+        return None
+    if not (line.startswith("|") or line.endswith("|") or line.count("|") >= 2):
+        return None
+    cells = [cell.strip() for cell in line.strip("|").split("|")]
+    cells = [cell for cell in cells if cell]
+    return " — ".join(cells) if cells else ""
+
+
+def clean_text_for_speech(
+    text: str,
+    *,
+    clean_pdf: bool = True,
+    strip_page_numbers: bool | None = None,
+) -> str:
     """Normalize text for TTS, optionally repairing PDF line breaks and noise."""
-    cleaned = text.translate(_LIGATURES).replace("\r\n", "\n").replace("\r", "\n").strip()
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if not clean_pdf:
+        return normalized.translate(_LIGATURES).strip()
+
+    # Rejoin words split across PDF line endings, including pdfium's \x02 soft hyphen.
+    normalized = _PDF_STX_BREAK.sub(r"\1\2", normalized)
+    normalized = _PDF_HYPHEN_BREAK.sub(r"\1\2", normalized)
+    cleaned = normalized.translate(_LIGATURES).strip()
     if not cleaned:
         return ""
-    if not clean_pdf:
-        return cleaned
 
-    # Rejoin words split across PDF line endings (e.g. "compu-\nter" -> "computer").
-    cleaned = _PDF_HYPHEN_BREAK.sub(r"\1\2", cleaned)
-
+    do_strip_pages = clean_pdf if strip_page_numbers is None else strip_page_numbers
     raw_lines = cleaned.split("\n")
     has_prose_lines = len(raw_lines) > 1 and any(
         line.strip() and not _STANDALONE_PAGE_NUM.match(line.strip()) for line in raw_lines
@@ -97,6 +151,7 @@ def clean_text_for_speech(text: str, *, clean_pdf: bool = True) -> str:
         if not current_lines:
             return
         paragraph = " ".join(current_lines)
+        paragraph = _clean_markdown_inline(paragraph)
         paragraph = _URL.sub(_strip_url, paragraph)
         paragraph = _CITATION.sub(_strip_citation, paragraph)
         paragraph = _SPACE.sub(" ", paragraph).strip()
@@ -109,8 +164,28 @@ def clean_text_for_speech(text: str, *, clean_pdf: bool = True) -> str:
         if not line:
             _flush()
             continue
-        if has_prose_lines and _STANDALONE_PAGE_NUM.match(line):
+        if _MD_TABLE_SEP.match(line) or _MD_HR.match(line):
+            _flush()
             continue
+        if do_strip_pages and has_prose_lines and _is_standalone_page_number(line):
+            continue
+        table_row = _clean_markdown_table_row(line)
+        if table_row is not None:
+            _flush()
+            if table_row:
+                current_lines.append(table_row)
+                _flush()
+            continue
+        if _MD_HEADING_PREFIX.match(line):
+            _flush()
+            current_lines.append(_MD_HEADING_PREFIX.sub("", line).strip())
+            _flush()
+            continue
+        if _MD_BLOCKQUOTE.match(line):
+            line = _MD_BLOCKQUOTE.sub("", line).strip()
+            if not line:
+                _flush()
+                continue
         if _LIST_ITEM.match(line):
             _flush()
             current_lines.append(line)

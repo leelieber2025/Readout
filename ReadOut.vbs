@@ -4,7 +4,6 @@ Dim fso, shell, folder, env, command
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
 folder = fso.GetParentFolderName(WScript.ScriptFullName)
-shell.CurrentDirectory = folder
 Set env = shell.Environment("PROCESS")
 env("READOUT_HOME") = folder
 env("PYTHONNOUSERSITE") = "1"

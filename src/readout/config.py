@@ -150,7 +150,7 @@ def load_config(path: Path) -> Config:
         return config
     try:
         raw = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         backup = path.with_suffix(".json.bak")
         try:
             path.replace(backup)

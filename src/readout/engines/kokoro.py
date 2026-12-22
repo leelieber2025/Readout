@@ -234,7 +234,7 @@ class KokoroEngine:
             return None
         try:
             data = json.loads(self.bench_cache.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             return None
         entry = data.get(key) if isinstance(data, dict) else None
         return entry if isinstance(entry, dict) else None
@@ -249,7 +249,7 @@ class KokoroEngine:
                     loaded = json.loads(self.bench_cache.read_text(encoding="utf-8"))
                     if isinstance(loaded, dict):
                         existing = loaded
-                except (OSError, json.JSONDecodeError):
+                except (OSError, json.JSONDecodeError, UnicodeDecodeError):
                     existing = {}
             existing[key] = entry
             self.bench_cache.parent.mkdir(parents=True, exist_ok=True)

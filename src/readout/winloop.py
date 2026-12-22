@@ -317,6 +317,7 @@ class WinLoop:
         on_pause: Callable[[], None] | None = None,
         on_prev: Callable[[], None] | None = None,
         on_next: Callable[[], None] | None = None,
+        on_hotkey_failed: Callable[[list[str]], None] | None = None,
     ) -> None:
         self.read_hotkey = read_hotkey
         self.stop_hotkey = stop_hotkey
@@ -331,6 +332,7 @@ class WinLoop:
         self.on_prev = on_prev
         self.on_next = on_next
         self.on_clipboard = on_clipboard
+        self.on_hotkey_failed = on_hotkey_failed
         self._thread = None
         self._thread_id = 0
         self._hwnd = None
@@ -474,6 +476,7 @@ class WinLoop:
         if not user32.AddClipboardFormatListener(hwnd):
             logger.error("clipboard listener failed: %s", ctypes.get_last_error())
         registered: list[int] = []
+        failed: list[str] = []
         for ident, spec in (
             (1, self.read_hotkey),
             (2, self.stop_hotkey),
@@ -482,8 +485,14 @@ class WinLoop:
             (5, self.prev_hotkey),
             (6, self.next_hotkey),
         ):
-            if spec and self._register(ident, spec):
+            if not spec:
+                continue
+            if self._register(ident, spec):
                 registered.append(ident)
+            else:
+                failed.append(spec)
+        if failed and self.on_hotkey_failed is not None:
+            self._spawn("readout-hotkey-failed", self.on_hotkey_failed, list(failed))
         logger.info(
             "hotkeys armed read=%s selection=%s pause=%s stop=%s prev=%s next=%s",
             self.read_hotkey,

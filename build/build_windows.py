@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build ReadOut-1.3.2-win-x64.zip. Models are not included."""
+"""Build ReadOut-1.3.3-win-x64.zip. Models are not included."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ CACHE = ROOT / ".cache"
 WHEELHOUSE = CACHE / "wheelhouse-win"
 WORK = CACHE / "win-stage"
 DIST = ROOT / "dist"
-ZIP_NAME = "ReadOut-1.3.2-win-x64.zip"
+ZIP_NAME = "ReadOut-1.3.3-win-x64.zip"
 
 PACKAGES = [
     "numpy==2.5.5",
@@ -221,25 +221,7 @@ def stage(embed_zip: Path, wheels: list[Path]) -> None:
     license_path = ROOT / "LICENSE"
     if license_path.is_file():
         shutil.copy2(license_path, WORK / "LICENSE")
-    config = {
-        "version": 1,
-        "engine": "phonon",
-        "voices": {"phonon": "Easton", "kokoro": "af_heart"},
-        "speed": 1.0,
-        "auto_read_on_copy": False,
-        "clean_pdf_text": True,
-        "notify_on_read": False,
-        "hotkey_read": "ctrl+alt+r",
-        "hotkey_selection": "ctrl+alt+x",
-        "hotkey_pause": "ctrl+alt+p",
-        "hotkey_stop": "ctrl+alt+s",
-        "hotkey_prev": "ctrl+alt+left",
-        "hotkey_next": "ctrl+alt+right",
-        "kokoro_provider": "auto",
-        "convert_output_dir": "",
-        "convert_merge_mp3": False,
-    }
-    (WORK / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    # Do not stage config.json: load_config() generates it on first run so upgrades preserve user settings.
     banned = []
     for path in WORK.rglob("*"):
         relative = path.relative_to(WORK).as_posix()
@@ -269,7 +251,6 @@ def write_zip() -> Path:
         "ReadOut.exe",
         "ReadOut.vbs",
         "ReadOut-debug.bat",
-        "config.json",
         "README.md",
         "app/readout/__main__.py",
         "app/readout/startup.py",
@@ -278,6 +259,8 @@ def write_zip() -> Path:
         "runtime/Lib/site-packages/cloudpickle/__init__.py",
     ]
     missing = [item for item in required if item not in names]
+    if "config.json" in names:
+        missing.append("config.json must not be packaged (would overwrite user settings on upgrade)")
     if not any(name.startswith("runtime/Lib/site-packages/lameenc") and name.endswith(".pyd") for name in names):
         missing.append("lameenc pyd")
     if any(

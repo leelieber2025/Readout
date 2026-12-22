@@ -1,6 +1,5 @@
 @echo off
 setlocal
-cd /d "%~dp0"
 set "READOUT_HOME=%~dp0"
 set "PYTHONNOUSERSITE=1"
 set "HF_HUB_OFFLINE=1"

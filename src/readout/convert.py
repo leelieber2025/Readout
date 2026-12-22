@@ -65,7 +65,7 @@ def _read_manifest(folder: Path) -> dict | None:
         return None
     try:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -179,22 +179,93 @@ def chapter_path(folder: Path, index: int, title: str, total: int = 0) -> Path:
     return folder / f"{index:0{width}d} - {safe_title(title)}.mp3"
 
 
-def _commit_staged_outputs(stage: Path, folder: Path, source: Path, staged_files: list[Path]) -> list[Path]:
+def _fallback_output_dir(folder: Path) -> Path:
+    counter = 2
+    while True:
+        candidate = folder.parent / f"{folder.name} ({counter})"
+        if not candidate.exists():
+            return candidate
+        counter += 1
+
+
+def _commit_to_fresh_folder(folder: Path, source: Path, staged_files: list[Path]) -> list[Path]:
     folder.mkdir(parents=True, exist_ok=True)
-    old_manifest = _read_manifest(folder)
-    old_files = set(old_manifest.get("files") or []) if old_manifest else set()
-    new_names = {item.name for item in staged_files}
     final_mp3s: list[Path] = []
     for staged in staged_files:
         dest = folder / staged.name
         os.replace(staged, dest)
         if dest.suffix.lower() == ".mp3":
             final_mp3s.append(dest)
-    for stale_name in old_files - new_names:
-        stale_path = folder / stale_name
-        if stale_path.parent == folder:
-            stale_path.unlink(missing_ok=True)
     _write_manifest(folder, source, [item.name for item in staged_files])
+    return final_mp3s
+
+
+def _commit_staged_outputs(
+    stage: Path,
+    folder: Path,
+    source: Path,
+    staged_files: list[Path],
+    *,
+    partial: bool = False,
+) -> list[Path]:
+    logger = get_logger()
+    folder.mkdir(parents=True, exist_ok=True)
+    old_manifest = _read_manifest(folder)
+    old_files = set(old_manifest.get("files") or []) if old_manifest else set()
+    new_names = {item.name for item in staged_files}
+    backup = stage / ".backup"
+    backup.mkdir(exist_ok=True)
+    moved_out: list[tuple[Path, Path]] = []
+    moved_in: list[tuple[Path, Path]] = []
+
+    def _rollback() -> None:
+        for dest, orig_staged in reversed(moved_in):
+            try:
+                os.replace(dest, orig_staged)
+            except OSError:
+                logger.exception("rollback of staged file failed: %s", dest)
+        for dest, bkp in reversed(moved_out):
+            try:
+                os.replace(bkp, dest)
+            except OSError:
+                logger.exception("rollback of backup file failed: %s", dest)
+
+    try:
+        # Phase 1: move existing targets into backup so locked files fail before any replacement.
+        for staged in staged_files:
+            dest = folder / staged.name
+            if dest.exists():
+                bkp = backup / staged.name
+                os.replace(dest, bkp)
+                moved_out.append((dest, bkp))
+        # Phase 2: move newly rendered files into place.
+        final_mp3s: list[Path] = []
+        for staged in staged_files:
+            dest = folder / staged.name
+            os.replace(staged, dest)
+            moved_in.append((dest, staged))
+            if dest.suffix.lower() == ".mp3":
+                final_mp3s.append(dest)
+    except OSError as exc:
+        logger.warning(
+            "could not replace files in %s (%s); rolling back and saving new audio to a fresh folder",
+            folder,
+            exc,
+        )
+        _rollback()
+        fallback = _fallback_output_dir(folder)
+        return _commit_to_fresh_folder(fallback, source, staged_files)
+
+    if not partial:
+        for stale_name in old_files - new_names:
+            stale_path = folder / stale_name
+            if stale_path.parent == folder:
+                try:
+                    stale_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("could not remove stale file %s: %s", stale_path, exc)
+    manifest_files = sorted(old_files | new_names) if partial else [item.name for item in staged_files]
+    _write_manifest(folder, source, manifest_files)
     return final_mp3s
 
 
@@ -255,10 +326,12 @@ def convert_document(
             return committed
 
         staged_mp3s: list[Path] = []
+        cancelled = False
         for index, chapter in enumerate(chapters, start=1):
             if cancel is not None and cancel.is_set():
                 logger.info("conversion cancelled: %s", path.name)
-                return []
+                cancelled = True
+                break
             if progress:
                 progress(path.name, index, total, chapter.title)
             destination = chapter_path(stage, index, chapter.title, total=total)
@@ -273,16 +346,17 @@ def convert_document(
                 )
             except _ConversionCancelled:
                 logger.info("conversion cancelled mid-chapter: %s", path.name)
-                return []
+                cancelled = True
+                break
             if not wrote:
                 continue
             staged_mp3s.append(destination)
-        if not staged_mp3s or (cancel is not None and cancel.is_set()):
+        if not staged_mp3s:
             return []
         staged_all = list(staged_mp3s)
         if len(staged_mp3s) > 1:
             staged_all.append(_write_playlist(stage, staged_mp3s))
-        committed = _commit_staged_outputs(stage, folder, path, staged_all)
+        committed = _commit_staged_outputs(stage, folder, path, staged_all, partial=cancelled)
         for item in committed:
             logger.info("wrote %s", item)
         return committed

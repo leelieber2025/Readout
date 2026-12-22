@@ -27,6 +27,87 @@ from readout.model_pins import (
 )
 
 ENGLISH_KOKORO_PREFIXES = ("af_", "am_", "bf_", "bm_")
+_HASH_CACHE_LOCK = threading.Lock()
+
+
+def _hash_cache_path(home: Path) -> Path:
+    return home / "cache" / "model_hashes.json"
+
+
+def _load_hash_cache(home: Path) -> dict[str, dict]:
+    cache_file = _hash_cache_path(home)
+    if not cache_file.is_file():
+        return {}
+    try:
+        data = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_hash_cache(home: Path, data: dict[str, dict]) -> None:
+    cache_file = _hash_cache_path(home)
+    try:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        fd, raw_tmp = tempfile.mkstemp(dir=cache_file.parent, prefix=".hashes.", suffix=".tmp")
+        tmp = Path(raw_tmp)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(data, indent=2) + "\n")
+                handle.flush()
+            os.replace(tmp, cache_file)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+    except OSError:
+        pass
+
+
+def _verified_file(
+    home: Path,
+    relpath: str,
+    path: Path,
+    expected_size: int,
+    expected_sha256: str,
+    *,
+    use_cache: bool = True,
+) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    if st.st_size != expected_size:
+        return False
+    expected = expected_sha256.lower()
+    if use_cache:
+        with _HASH_CACHE_LOCK:
+            entry = _load_hash_cache(home).get(relpath)
+            if (
+                isinstance(entry, dict)
+                and entry.get("size") == st.st_size
+                and entry.get("mtime_ns") == st.st_mtime_ns
+                and entry.get("sha256") == expected
+            ):
+                return True
+    digest = sha256_file(path)
+    if digest == expected:
+        with _HASH_CACHE_LOCK:
+            cache = _load_hash_cache(home)
+            cache[relpath] = {
+                "size": st.st_size,
+                "mtime_ns": st.st_mtime_ns,
+                "sha256": digest,
+            }
+            _save_hash_cache(home, cache)
+        return True
+    with _HASH_CACHE_LOCK:
+        cache = _load_hash_cache(home)
+        if relpath in cache:
+            cache.pop(relpath, None)
+            _save_hash_cache(home, cache)
+    return False
 
 
 def models_dir(home: Path) -> Path:
@@ -46,22 +127,25 @@ def _pins(engine: str | None = None) -> list[PinnedFile]:
     return [item for item in ordered if item.engine == engine]
 
 
-def file_ok(home: Path, item: PinnedFile) -> bool:
+def file_ok(home: Path, item: PinnedFile, *, use_cache: bool = True) -> bool:
     path = models_dir(home) / item.relpath
-    if not path.is_file() or path.stat().st_size != item.size:
-        return False
-    return sha256_file(path) == item.sha256
+    return _verified_file(home, item.relpath, path, item.size, item.sha256, use_cache=use_cache)
 
 
 def catalog_path(home: Path) -> Path:
     return models_dir(home) / VOICE_CATALOG_RELPATH
 
 
-def catalog_ok(home: Path) -> bool:
+def catalog_ok(home: Path, *, use_cache: bool = True) -> bool:
     path = catalog_path(home)
-    if not path.is_file() or path.stat().st_size != VOICE_CATALOG_SIZE:
-        return False
-    return sha256_file(path) == VOICE_CATALOG_SHA256
+    return _verified_file(
+        home,
+        VOICE_CATALOG_RELPATH,
+        path,
+        VOICE_CATALOG_SIZE,
+        VOICE_CATALOG_SHA256,
+        use_cache=use_cache,
+    )
 
 
 def engine_ready(home: Path, engine: str) -> bool:
@@ -91,7 +175,12 @@ def status_lines(home: Path) -> list[str]:
                 and (root / "kokoro" / "kokoro-v1.0.onnx").is_file()
                 and (root / "kokoro" / "voices-en.npz").is_file()
             )
-        state = "ready" if ok else f"{ready}/{len(pins)} files"
+        if ok:
+            state = "ready"
+        elif ready == 0:
+            state = "not downloaded"
+        else:
+            state = f"{ready}/{len(pins)} files"
         lines.append(f"{label}: {state}")
     return lines
 
@@ -209,30 +298,42 @@ def ensure_models(
     cancel: threading.Event | None = None,
     *,
     force: bool = False,
+    engines: tuple[str, ...] | list[str] | None = None,
 ) -> bool:
     """Download missing or corrupt pinned files. A good file is left in place.
 
-    ``force`` is the tray's Re-download / repair action. It retries only files
-    that are missing or fail their size and SHA-256 check. One failure does not
-    skip the remaining files; every failure is reported together. Phonon is
-    fetched before Kokoro. A verified engine stays usable when the other fails.
+    ``force`` is the tray's Re-download / repair action. It bypasses the hash
+    cache and retries only files that are missing or fail their size and SHA-256
+    check. When ``engines`` is given, only files for those engine(s) are checked
+    or downloaded (on-demand download).
     """
     logger = get_logger()
-    logger.info("checking models in %s (repair=%s)", models_dir(home), force)
+    target_engines = set(engines) if engines is not None else {"phonon", "kokoro"}
+    use_cache = not force
+    logger.info(
+        "checking models in %s (repair=%s engines=%s)",
+        models_dir(home),
+        force,
+        sorted(target_engines),
+    )
     downloaded = False
     failures: list[tuple[str, BaseException]] = []
     cancelled = False
     for item in download_order():
+        if item.engine not in target_engines:
+            continue
         if cancel is not None and cancel.is_set():
             cancelled = True
             break
-        if file_ok(home, item):
+        if file_ok(home, item, use_cache=use_cache):
             continue
         dest = models_dir(home) / item.relpath
         logger.info("downloading %s", item.relpath)
         downloaded = True
         try:
             download_verified(item.url, dest, item.sha256, progress, cancel)
+            # Prime hash cache after verified download.
+            file_ok(home, item, use_cache=False)
         except Exception as exc:
             if cancel is not None and cancel.is_set():
                 cancelled = True
@@ -241,17 +342,21 @@ def ensure_models(
             failures.append((item.relpath, exc))
     if cancelled:
         raise DownloadError("model download cancelled")
-    catalog_error = refresh_english_voice_catalog(home)
-    if catalog_error:
-        failures.append((VOICE_CATALOG_RELPATH, DownloadError(catalog_error)))
-    bin_pin = next((item for item in FILES if item.relpath.endswith("voices-v1.0.bin")), None)
-    voices_npz = models_dir(home) / "kokoro" / "voices-en.npz"
-    if bin_pin is not None and file_ok(home, bin_pin) and (force or downloaded or not voices_npz.is_file()):
-        try:
-            _write_kokoro_english_voices(home)
-        except Exception as exc:
-            logger.exception("could not build Kokoro English voices")
-            failures.append((bin_pin.relpath, exc))
+    if "phonon" in target_engines:
+        catalog_error = refresh_english_voice_catalog(home)
+        if catalog_error:
+            failures.append((VOICE_CATALOG_RELPATH, DownloadError(catalog_error)))
+    if "kokoro" in target_engines:
+        bin_pin = next((item for item in FILES if item.relpath.endswith("voices-v1.0.bin")), None)
+        voices_npz = models_dir(home) / "kokoro" / "voices-en.npz"
+        if bin_pin is not None and file_ok(home, bin_pin, use_cache=use_cache) and (
+            force or downloaded or not voices_npz.is_file()
+        ):
+            try:
+                _write_kokoro_english_voices(home)
+            except Exception as exc:
+                logger.exception("could not build Kokoro English voices")
+                failures.append((bin_pin.relpath, exc))
     if failures:
         message = _format_failures(failures)
         logger.error(message)

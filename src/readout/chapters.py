@@ -11,10 +11,10 @@ _NUMBER_WORDS = (
     "eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty"
 )
 _CHAPTER = re.compile(
-    rf"^(?:chapter|part|book)\s+(?:[0-9]+|[ivxlcdm]+|{_NUMBER_WORDS})(?:(?:\s*[:.\-—]\s*|\s+)(\S.*))?$",
+    rf"^(chapter|part|book)\s+(?:([0-9]+)|([ivxlcdm]+)|({_NUMBER_WORDS}))(?:(\s*[:.\-—]\s*|\s+)(\S.*))?$",
     re.IGNORECASE,
 )
-_NUMBERED = re.compile(r"^(\d+(?:\.\d+){0,2})[.)]?\s+(\S.{0,80})$")
+_NUMBERED = re.compile(r"^(\d+(?:\.\d+)+|\d+[.)])\s+(\S.{0,80})$")
 _ALL_CAPS = re.compile(r"^[A-Z][A-Z0-9][A-Z0-9 ,:'’\-]{1,58}[A-Z0-9.]$")
 _FENCE = re.compile(r"^\s*(?:`{3,}|~{3,})")
 
@@ -25,19 +25,37 @@ class Chapter:
     text: str
 
 
-def _is_heading_line(line: str, *, allow_numbered: bool = True) -> tuple[str, bool] | None:
+def _is_heading_line(
+    line: str,
+    *,
+    allow_numbered: bool = True,
+    next_line: str = "",
+) -> tuple[str, bool] | None:
     stripped = line.strip()
     if not stripped or len(stripped) > 80:
         return None
     match = _MD_HEADING.match(stripped)
     if match:
         return match.group(1).strip(), False
+    next_stripped = next_line.strip()
+    next_continues_prose = bool(next_stripped) and next_stripped[0].islower()
     match = _CHAPTER.match(stripped)
-    if match:
+    if match and not next_continues_prose and not stripped.endswith((",", ";")):
+        keyword, _digits, roman, _word_num, sep, subtitle = match.groups()
+        if subtitle:
+            has_punct_sep = bool(sep) and any(ch in sep for ch in ":.-—")
+            if not has_punct_sep:
+                # Reject prose like "part I enjoyed..." or "Part I enjoyed...".
+                if keyword[0].islower() or subtitle[0].islower():
+                    return None
+                if roman and roman.islower():
+                    return None
+        elif keyword[0].islower() and roman and roman.islower():
+            return None
         return stripped, False
-    if allow_numbered:
+    if allow_numbered and not next_continues_prose:
         match = _NUMBERED.match(stripped)
-        if match and not stripped.endswith("."):
+        if match and not stripped.endswith((".", ",", ";")):
             return stripped, True
     if _ALL_CAPS.match(stripped) and len(stripped.split()) <= 8:
         return stripped.title(), False
@@ -56,7 +74,8 @@ def chapters_from_text(text: str) -> list[Chapter]:
         if in_fence:
             continue
         prev_blank = index == 0 or not lines[index - 1].strip()
-        hit = _is_heading_line(line, allow_numbered=prev_blank)
+        next_line = lines[index + 1] if index + 1 < len(lines) else ""
+        hit = _is_heading_line(line, allow_numbered=prev_blank, next_line=next_line)
         if hit:
             headings.append((index, hit[0], hit[1]))
     # Drop numbered "headings" that have no body before the next heading (ordinary numbered lists).
@@ -78,8 +97,8 @@ def chapters_from_text(text: str) -> list[Chapter]:
     for position, (start, title) in enumerate(filtered):
         end = filtered[position + 1][0] if position + 1 < len(filtered) else len(lines)
         body = "\n".join(lines[start + 1 : end]).strip()
-        if body:
-            chapters.append(Chapter(title, body))
+        chapter_text = f"{title}\n\n{body}" if body else title
+        chapters.append(Chapter(title, chapter_text))
     return chapters or [Chapter("Full text", text.strip())]
 
 
@@ -90,7 +109,11 @@ def chapters_from_blocks(blocks: list[tuple[str, str]]) -> list[Chapter]:
     body: list[str] = []
 
     def flush() -> None:
-        text = "\n".join(part for part in body if part.strip()).strip()
+        parts: list[str] = []
+        if title:
+            parts.append(title)
+        parts.extend(part for part in body if part.strip())
+        text = "\n\n".join(parts).strip()
         if text:
             chapters.append(Chapter(title or "Full text", text))
 

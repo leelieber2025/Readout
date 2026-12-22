@@ -41,7 +41,7 @@ class ChapterTests(unittest.TestCase):
             ]
         )
         self.assertEqual([chapter.title for chapter in chapters], ["Full text", "Alpha", "Beta"])
-        self.assertEqual(chapters[1].text, "Body A")
+        self.assertEqual(chapters[1].text, "Alpha\n\nBody A")
 
 
 class EncodingTests(unittest.TestCase):

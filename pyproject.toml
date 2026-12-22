@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "readout"
-version = "1.3.2"
+version = "1.3.3"
 description = "Portable Windows offline English TTS tray app and document-to-MP3 converter"
 readme = "README.md"
 license = { file = "LICENSE" }

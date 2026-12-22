@@ -203,7 +203,6 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE prev, LPSTR command, int show) 
         return 1;
     }
 
-    SetCurrentDirectoryW(home);
     SetEnvironmentVariableW(L"READOUT_HOME", home);
     SetEnvironmentVariableW(L"PYTHONNOUSERSITE", L"1");
     SetEnvironmentVariableW(L"HF_HUB_OFFLINE", L"1");
@@ -216,7 +215,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE prev, LPSTR command, int show) 
     ZeroMemory(&process, sizeof(process));
 
     if (!CreateProcessW(python, cmdline, NULL, NULL, FALSE, CREATE_NO_WINDOW,
-                        NULL, home, &startup, &process)) {
+                        NULL, NULL, &startup, &process)) {
         wchar_t message[1024];
         wchar_t err_text[32];
         format_ulong(GetLastError(), err_text, 32);

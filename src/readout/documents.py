@@ -23,14 +23,19 @@ class NoExtractableText(Exception):
     """Raised when a document has no extractable text layer. OCR is not supported."""
 
 
-def _clean(text: str, clean_pdf: bool) -> str:
-    return clean_text_for_speech(text, clean_pdf=clean_pdf)
+def _clean(text: str, clean_pdf: bool, *, strip_page_numbers: bool = False) -> str:
+    return clean_text_for_speech(text, clean_pdf=clean_pdf, strip_page_numbers=strip_page_numbers)
 
 
-def _finalize_chapters(chapters: list[Chapter], clean_pdf: bool) -> list[Chapter]:
+def _finalize_chapters(
+    chapters: list[Chapter],
+    clean_pdf: bool,
+    *,
+    strip_page_numbers: bool = False,
+) -> list[Chapter]:
     cleaned: list[Chapter] = []
     for chapter in chapters:
-        text = _clean(chapter.text, clean_pdf)
+        text = _clean(chapter.text, clean_pdf, strip_page_numbers=strip_page_numbers)
         if text.strip():
             cleaned.append(Chapter(chapter.title, text))
     return cleaned
@@ -140,7 +145,7 @@ class _XhtmlTextExtractor(HTMLParser):
     def text(self) -> str:
         raw = "".join(self._chunks)
         lines = [re.sub(r"[ \t]+", " ", line).strip() for line in raw.splitlines()]
-        return "\n".join(line for line in lines if line)
+        return "\n\n".join(line for line in lines if line)
 
 
 def _epub_chapters(path: Path, *, clean_pdf: bool) -> list[Chapter]:
@@ -324,7 +329,7 @@ def _pdf_chapters(path: Path, *, clean_pdf: bool) -> list[Chapter]:
     if outline:
         return _chapters_from_outline(pages, raw, outline, clean_pdf)
     chapters = chapters_from_text(raw)
-    return _finalize_chapters(chapters, clean_pdf)
+    return _finalize_chapters(chapters, clean_pdf, strip_page_numbers=clean_pdf)
 
 
 def _pdf_outline(document) -> list[tuple[str, int | None, int]]:
@@ -332,7 +337,16 @@ def _pdf_outline(document) -> list[tuple[str, int | None, int]]:
     try:
         toc = document.get_toc()
         for item in toc or []:
-            if hasattr(item, "title"):
+            if hasattr(item, "get_title") and callable(item.get_title):
+                raw_title = item.get_title()
+                dest = item.get_dest() if hasattr(item, "get_dest") and callable(item.get_dest) else None
+                page_index = (
+                    dest.get_index()
+                    if dest is not None and hasattr(dest, "get_index") and callable(dest.get_index)
+                    else None
+                )
+                level = item.get_level() if hasattr(item, "get_level") and callable(item.get_level) else getattr(item, "level", 0)
+            elif hasattr(item, "title"):
                 raw_title = getattr(item, "title", None)
                 page_index = getattr(item, "page_index", None)
                 level = getattr(item, "level", 0)
@@ -383,8 +397,8 @@ def _chapters_from_outline(
             body = "\n\n".join(pages[start_page:end_page]).strip()
             if body:
                 chapters.append(Chapter(title, body))
-        finalized = _finalize_chapters(chapters, clean_pdf)
+        finalized = _finalize_chapters(chapters, clean_pdf, strip_page_numbers=clean_pdf)
         if finalized:
             return finalized
-    fallback = _finalize_chapters(chapters_from_text(raw), clean_pdf)
-    return fallback or _finalize_chapters([Chapter("Full text", raw)], clean_pdf)
+    fallback = _finalize_chapters(chapters_from_text(raw), clean_pdf, strip_page_numbers=clean_pdf)
+    return fallback or _finalize_chapters([Chapter("Full text", raw)], clean_pdf, strip_page_numbers=clean_pdf)

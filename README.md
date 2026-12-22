@@ -10,7 +10,7 @@ A portable Windows 10/11 (64-bit) offline English text-to-speech tray app and do
 
 ## Quick Start
 
-1. Download and unzip `ReadOut-1.3.2-win-x64.zip` to a short folder path (for example `C:\Tools\ReadOut`).
+1. Download and unzip `ReadOut-1.3.3-win-x64.zip` to a short folder path (for example `C:\Tools\ReadOut`).
 2. Double-click `ReadOut.exe` (or `ReadOut.vbs` if Windows SmartScreen prompts).
 3. On first launch, ReadOut downloads and verifies the speech models (~400 MB) into `models/`. Progress appears on the tray icon tooltip and in `readout.log`. After that, everything works offline.
 4. Copy any English text and press **Ctrl+Alt+R** to listen.
@@ -93,7 +93,7 @@ ReadOut 是一款免安装的 Windows 10/11（64 位）离线英文朗读与文�
 
 ### 快速开始
 
-1. 解压 `ReadOut-1.3.2-win-x64.zip` 到较短路径（如 `C:\Tools\ReadOut`）。
+1. 解压 `ReadOut-1.3.3-win-x64.zip` 到较短路径（如 `C:\Tools\ReadOut`）。
 2. 双击 `ReadOut.exe`（若 SmartScreen 拦截，点「更多信息 → 仍要运行」或双击 `ReadOut.vbs`）。
 3. 首次启动会自动下载并校验语音模型（约 400 MB）到 `models/`，托盘提示进度，完成后即可完全离线使用。
 4. 复制英文文本后按 **Ctrl+Alt+R** 即可朗读。如遇启动异常，运行 `ReadOut-debug.bat` 查看日志 `readout.log`。

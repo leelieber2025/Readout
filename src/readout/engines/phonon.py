@@ -156,8 +156,14 @@ class PhononEngine:
     def synthesize(self, text: str, voice: str, speed: float, stop) -> Iterator[AudioChunk]:
         from readout.runtime import synth_lock
 
+        if stop.is_set():
+            return
         with synth_lock:
-            yield from self._synthesize(text, voice, speed, stop)
+            chunks = list(self._synthesize(text, voice, speed, stop))
+        for chunk in chunks:
+            if stop.is_set():
+                return
+            yield chunk
 
     def _synthesize(self, text: str, voice: str, speed: float, stop) -> Iterator[AudioChunk]:
         if stop.is_set():

@@ -22,9 +22,11 @@ class Speaker:
         self,
         player_factory: Callable[[], PcmPlayer] | None = None,
         on_state_change: Callable[[str], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
     ) -> None:
         self._player_factory = player_factory
         self._on_state_change = on_state_change
+        self._on_error = on_error
         self._lock = threading.Lock()
         self._op_lock = threading.Lock()
         self._stop = threading.Event()
@@ -58,6 +60,14 @@ class Speaker:
             except Exception:
                 get_logger().exception("state callback failed")
 
+    def _emit_error(self, message: str) -> None:
+        cb = self._on_error
+        if cb is not None:
+            try:
+                cb(message)
+            except Exception:
+                get_logger().exception("error callback failed")
+
     def start(
         self,
         text: str,
@@ -68,7 +78,7 @@ class Speaker:
         clean_pdf: bool = True,
         repeat: bool | None = None,
     ) -> None:
-        chunks = split_for_speech(text, clean_pdf=clean_pdf)
+        chunks = split_for_speech(text, max_total=None, clean_pdf=clean_pdf)
         with self._op_lock:
             if repeat is not None:
                 with self._lock:
@@ -285,6 +295,7 @@ class Speaker:
         except Exception as exc:
             self.last_error = str(exc)
             logger.exception("speech failed")
+            self._emit_error(self.last_error)
         finally:
             # On normal completion, wait for queue space so no audio chunk is dropped.
             # On cancel or consumer failure (stop.is_set()), exit immediately without blocking.
@@ -335,6 +346,7 @@ class Speaker:
             self.last_error = str(exc)
             stop.set()
             logger.exception("playback failed")
+            self._emit_error(self.last_error)
         finally:
             if not stale:
                 stop.set()

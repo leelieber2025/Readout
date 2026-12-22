@@ -44,6 +44,38 @@ def _text_from_args(args) -> str:
     return args.text or ""
 
 
+def _start_drop_progress_icon():
+    if sys.platform != "win32":
+        return None
+    try:
+        import pystray
+        from readout.app import _make_icons
+
+        icons = _make_icons()
+        icon = pystray.Icon("ReadOut", icons["speaking"], "ReadOut · Converting...")
+        icon.run_detached()
+        return icon
+    except Exception:
+        return None
+
+
+def _show_drop_summary(written_count: int, parent: Path, errors: list[str]) -> None:
+    if sys.platform != "win32":
+        return
+    from readout.app import _message_box
+
+    if errors and written_count == 0:
+        _message_box("Conversion failed:\n\n" + "\n".join(errors[:5]), "ReadOut")
+    elif errors:
+        _message_box(
+            f"Converted {written_count} MP3 file(s) to:\n{parent}\n\n"
+            f"Some files failed:\n" + "\n".join(errors[:5]),
+            "ReadOut",
+        )
+    else:
+        _message_box(f"Converted {written_count} MP3 file(s) to:\n{parent}", "ReadOut")
+
+
 def _convert_cli(files: list[str], out: str | None, interactive: bool) -> int:
     from readout.config import save_config
     from readout.convert import convert_document, default_output_parent, plan_output_dirs
@@ -76,41 +108,65 @@ def _convert_cli(files: list[str], out: str | None, interactive: bool) -> int:
         parent.mkdir(parents=True, exist_ok=True)
     else:
         parent = default_output_parent(config.convert_output_dir, sources)
+    progress_icon = _start_drop_progress_icon() if interactive else None
+    total_written = 0
+    errors: list[str] = []
     try:
-        ensure_models(home)
-    except Exception as exc:
-        logger.warning("ensure_models during convert: %s", exc)
-        print(exc, file=sys.stderr)
-        if not engine_ready(home, config.engine):
-            logger.error("engine %s is not ready for conversion", config.engine)
-            return 1
-    engine = open_engine(home, config.engine, config.kokoro_provider)
-    voice = config.voice_for(config.engine)
-    output_dirs = plan_output_dirs(sources, parent)
-    code = 0
-    for path in sources:
         try:
-            written = convert_document(
-                path,
-                engine,
-                voice,
-                config.speed,
-                clean_pdf=config.clean_pdf_text,
-                output_parent=parent,
-                output_dir=output_dirs[path],
-                merge=config.convert_merge_mp3,
-            )
-            for item in written:
-                print(item)
-        except NoExtractableText as exc:
-            logger.warning("conversion skipped (%s): %s", path.name, exc)
-            print(f"{path.name}: {exc}", file=sys.stderr)
-            code = 1
+            ensure_models(home, engines=(config.engine,))
         except Exception as exc:
-            logger.exception("conversion failed for %s", path)
-            print(f"{path.name}: {exc}", file=sys.stderr)
-            code = 1
-    return code
+            logger.warning("ensure_models during convert: %s", exc)
+            print(exc, file=sys.stderr)
+            if not engine_ready(home, config.engine):
+                logger.error("engine %s is not ready for conversion", config.engine)
+                errors.append(f"{config.engine} model is not ready: {exc}")
+                return 1
+        engine = open_engine(home, config.engine, config.kokoro_provider)
+        voice = config.voice_for(config.engine)
+        output_dirs = plan_output_dirs(sources, parent)
+        code = 0
+        for path in sources:
+            def _progress(filename: str, index: int, total: int, _title: str, icon=progress_icon) -> None:
+                if icon is not None:
+                    try:
+                        icon.title = f"ReadOut · {filename} {index}/{total}"[:127]
+                    except Exception:
+                        pass
+
+            try:
+                written = convert_document(
+                    path,
+                    engine,
+                    voice,
+                    config.speed,
+                    clean_pdf=config.clean_pdf_text,
+                    progress=_progress if interactive else None,
+                    output_parent=parent,
+                    output_dir=output_dirs[path],
+                    merge=config.convert_merge_mp3,
+                )
+                total_written += len(written)
+                for item in written:
+                    print(item)
+            except NoExtractableText as exc:
+                logger.warning("conversion skipped (%s): %s", path.name, exc)
+                print(f"{path.name}: {exc}", file=sys.stderr)
+                errors.append(f"{path.name}: {exc}")
+                code = 1
+            except Exception as exc:
+                logger.exception("conversion failed for %s", path)
+                print(f"{path.name}: {exc}", file=sys.stderr)
+                errors.append(f"{path.name}: {exc}")
+                code = 1
+        return code
+    finally:
+        if progress_icon is not None:
+            try:
+                progress_icon.stop()
+            except Exception:
+                pass
+        if interactive:
+            _show_drop_summary(total_written, parent, errors)
 
 
 def main(argv: list[str] | None = None) -> int:
