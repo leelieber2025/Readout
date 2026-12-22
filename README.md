@@ -44,15 +44,17 @@ Supported formats: **PDF**, **DOCX**, **EPUB**, **TXT**, **Markdown**.
 
 Each document is written into `<file name> (audio)` inside your chosen folder (unique folder names are assigned automatically if batch filenames collide). Enable **Merge chapters into one MP3** in the tray menu to output a single MP3 instead of one per chapter. Scanned PDFs without a text layer are reported as `no extractable text (OCR not supported)`.
 
+Cancelling a conversion that would replace an existing folder leaves that folder and its playlist unchanged. Chapters finished before the cancel are written next to it, in a folder whose name ends with `(partial)`.
+
 ---
 
 ## Tray Menu
 
-- **Playback**: Read clipboard, Pause / Resume, Previous / Next sentence, Stop, Export clipboard to WAV.
+- **Playback**: Read clipboard, Pause / Resume, Previous / Next sentence, Repeat (loop until Stop), Stop, Export clipboard to WAV.
 - **Documents**: Convert document to MP3..., live conversion progress, Cancel conversion, Merge chapters into one MP3.
 - **Voice & Engine**: switch between **Phonon 31M** (default voice `Easton`) and **Kokoro 82M** (default voice `af_heart`), and adjust speed (`0.75×` – `1.5×`).
-- **Options**: Auto-read on copy, PDF / text cleanup (rejoins hyphenated lines, strips URLs, citations, and repeating PDF headers/footers), Notifications on read, Start with Windows (`HKCU\...\Run`, no admin needed).
-- **Models & Device**: check/repair or import local model files; choose Kokoro device (`auto` benchmarks DirectML vs CPU once and picks the faster backend, or force `directml` / `cpu`).
+- **Options**: Auto-read on copy, PDF / text cleanup (rejoins hyphenated lines, strips URLs, citations, and repeating PDF headers/footers), Notifications on read, Start with Windows (`HKCU\...\Run`, no admin needed). Markup such as `**bold**`, links, and tables is removed only from Markdown files. Clipboard text, PDF, and plain text keep characters such as `|` and `>`.
+- **Models & Device**: check/repair the current engine, or import local model files. Repair does not download the other engine. Choose the Kokoro device (`auto` benchmarks DirectML vs CPU once and picks the faster backend, or force `directml` / `cpu`). Switching engines while a download is in progress queues that engine and starts it when the current download finishes.
 - **Files & logs**: quick shortcuts to the last MP3 folder, `exports/`, `config.json`, and `readout.log`.
 
 ---
@@ -109,7 +111,7 @@ ReadOut 是一款免安装的 Windows 10/11（64 位）离线英文朗读与文�
 | `Ctrl+Alt+Left` | 重读上一句 |
 | `Ctrl+Alt+Right` | 跳到下一句 |
 
-可在 `config.json` 中修改快捷键并重启生效。
+可在 `config.json` 中修改快捷键并重启生效。托盘 **Repeat** 会循环朗读当前文本，直到按 Stop。
 
 ### 文档转 MP3
 
@@ -119,6 +121,8 @@ ReadOut 是一款免安装的 Windows 10/11（64 位）离线英文朗读与文�
 - **命令行**：`ReadOut.exe convert --out D:\Audio book.epub chapter.pdf`
 
 默认按章节生成 MP3 与 `playlist.m3u8` 播放列表；在托盘勾选 **Merge chapters into one MP3** 可合并为单个 MP3。扫描版无文字层 PDF 会提示不支持 OCR。
+
+若重新转换时取消，已有目录和播放列表保持原样；取消前已完成的章节写到旁边名称以 `(partial)` 结尾的目录。**Re-download / repair** 只检查当前引擎。Markdown 的强调、链接和表格只在 `.md` 文件里清理；剪贴板、PDF 和纯文本会保留 `|`、`>` 等字符。下载过程中切换引擎会排队，当前下载结束后再下载新引擎。
 
 ### 引擎与显卡
 

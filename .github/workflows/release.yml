@@ -61,7 +61,7 @@ jobs:
           SUMS="dist/ReadOut-${VERSION}-SHA256SUMS"
           NOTES="Portable Windows x64 build for ReadOut ${VERSION}.
 
-          The program zip does not contain speech models; first launch downloads and verifies them into \`models/\`.
+          The program zip does not contain speech models. First launch downloads and verifies the default Phonon 31M model (~75 MB) into \`models/\`. Switching to Kokoro 82M downloads its weights (~354 MB) on demand. After a model is downloaded, that engine works offline. Re-download / repair checks only the engine currently in use.
           Check \`ReadOut-${VERSION}-win-x64.zip\` against \`ReadOut-${VERSION}-SHA256SUMS\` before unzipping."
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${ZIP}" "${SUMS}" --clobber
