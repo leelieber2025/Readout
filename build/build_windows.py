@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build ReadOut-1.3.3-win-x64.zip. Models are not included."""
+"""Build ReadOut-1.5.0-win-x64.zip. Models are not included."""
 
 from __future__ import annotations
 
@@ -19,12 +19,13 @@ CACHE = ROOT / ".cache"
 WHEELHOUSE = CACHE / "wheelhouse-win"
 WORK = CACHE / "win-stage"
 DIST = ROOT / "dist"
-ZIP_NAME = "ReadOut-1.3.3-win-x64.zip"
+ZIP_NAME = "ReadOut-1.5.0-win-x64.zip"
 
 PACKAGES = [
     "numpy==2.5.5",
     "ptts==0.8.1",
     "kokoro-onnx==0.6.1",
+    "kitten-text-processing==0.1.0",
     "pystray==0.19.5",
     "pillow==13.0.0",
     "onnxruntime-directml==1.24.4",
@@ -137,6 +138,7 @@ def download_wheels() -> list[Path]:
         "certifi-",
         "onnx-",
         "ml_dtypes-",
+        "kitten_text_processing-",
     ):
         if not any(name.startswith(prefix) for name in names):
             raise SystemExit(f"missing wheel {prefix}* in {names}")
@@ -225,7 +227,7 @@ def stage(embed_zip: Path, wheels: list[Path]) -> None:
     banned = []
     for path in WORK.rglob("*"):
         relative = path.relative_to(WORK).as_posix()
-        if relative.startswith("models/") or path.name in {"model.q8.gguf", "kokoro-v1.0.onnx", "voices-v1.0.bin"}:
+        if relative.startswith("models/") or path.name in {"model.q8.gguf", "kokoro-v1.0.onnx", "voices-v1.0.bin", "kitten_tts_2_mini.onnx", "voices_en.npz"}:
             banned.append(relative)
         elif path.name.endswith(".safetensors"):
             banned.append(relative)
@@ -264,7 +266,7 @@ def write_zip() -> Path:
     if not any(name.startswith("runtime/Lib/site-packages/lameenc") and name.endswith(".pyd") for name in names):
         missing.append("lameenc pyd")
     if any(
-        name.startswith("models/") or name.endswith((".gguf", ".safetensors")) or name.endswith("kokoro-v1.0.onnx")
+        name.startswith("models/") or name.endswith((".gguf", ".safetensors")) or name.endswith(("kokoro-v1.0.onnx", "kitten_tts_2_mini.onnx"))
         for name in names
     ):
         missing.append("model weights were packaged")

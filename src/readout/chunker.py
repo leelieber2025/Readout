@@ -36,6 +36,9 @@ _ABBREVIATIONS = {
     "am",
     "pm",
 }
+# Abbreviations that also end sentences ("I know who I am. You do not."). They
+# close the sentence when the next word starts with a capital letter.
+_MAY_END_SENTENCE = {"am", "pm", "etc", "co", "inc", "ltd"}
 
 _CLAUSE = re.compile(r"(?<=[,;:—–])\s+")
 _SPACE = re.compile(r"\s+")
@@ -199,6 +202,17 @@ def clean_text_for_speech(
     return "\n".join(paragraphs)
 
 
+class SpeechChunk(str):
+    """A piece of text to speak. ``ends_paragraph`` asks for a longer pause after it."""
+
+    ends_paragraph: bool = False
+
+    def __new__(cls, text: str, ends_paragraph: bool = False) -> "SpeechChunk":
+        chunk = super().__new__(cls, text)
+        chunk.ends_paragraph = ends_paragraph
+        return chunk
+
+
 def _word_before(text: str, index: int) -> str:
     """Letters immediately before a period, so ``U.S.`` stays one sentence."""
     end = index
@@ -206,6 +220,23 @@ def _word_before(text: str, index: int) -> str:
     while start > 0 and text[start - 1].isalnum():
         start -= 1
     return text[start:end].lower()
+
+
+def _abbreviation_continues(text: str, index: int, word: str) -> bool:
+    """True when the period at ``index`` belongs to an abbreviation, not a sentence end."""
+    if word not in _ABBREVIATIONS:
+        return False
+    if word != "no" and word not in _MAY_END_SENTENCE:
+        return True
+    rest = text[index + 1 :index + 80].lstrip(_CLOSERS).lstrip().lstrip("\"'“‘([")
+    if word == "no":
+        # "No. 5" is a number; "He said no. Then he left." is two sentences.
+        return rest[:1].isdigit()
+    if not rest[:1].isupper():
+        return True
+    following = re.match(r"[A-Za-z]+(?=\.)", rest)
+    # "Acme Co. Ltd. said" keeps going.
+    return following is not None and following.group(0).lower() in _MAY_END_SENTENCE
 
 
 def _sentence_end_after(text: str, index: int) -> int | None:
@@ -222,7 +253,7 @@ def _sentence_end_after(text: str, index: int) -> int | None:
         return None
     if mark == ".":
         word = _word_before(text, index)
-        if word in _ABBREVIATIONS:
+        if _abbreviation_continues(text, index, word):
             return None
         # Single-letter initialism like "U.S." or "J. Smith", not empty (after ')'/'"'/'...') or digits.
         if len(word) == 1 and word.isalpha():
@@ -315,10 +346,32 @@ def split_for_speech(
         cleaned = cleaned[:max_total].rsplit(" ", 1)[0].rstrip() or cleaned[:max_total]
         get_logger().warning("text truncated from %s to %s chars (limit %s)", original_len, len(cleaned), max_total)
     chunks: list[str] = []
-    for line in cleaned.split("\n"):
-        line = line.strip()
-        if not line:
-            continue
+    lines = [line for line in (raw.strip() for raw in cleaned.split("\n")) if line]
+    for position, line in enumerate(lines):
+        pieces: list[str] = []
         for sentence in _split_sentences(line):
-            chunks.extend(_wrap(sentence, max_chars))
-    return [chunk for chunk in chunks if chunk.strip()]
+            pieces.extend(_wrap(sentence, max_chars))
+        # Skip separators such as "* * *". Kokoro raises on text without phonemes.
+        pieces = [piece for piece in pieces if any(char.isalnum() for char in piece)]
+        if not pieces:
+            continue
+        following = lines[position + 1] if position + 1 < len(lines) else ""
+        # A hard-wrapped line (cleanup off) runs on into a lowercase line.
+        runs_on = line[-1] not in ".!?:" + _CLOSERS and following[:1].islower()
+        chunks.extend(SpeechChunk(piece) for piece in pieces[:-1])
+        chunks.append(SpeechChunk(pieces[-1], ends_paragraph=not runs_on))
+    return chunks
+
+
+def shorten_first_chunk(chunks: list[str], max_chars: int = 120, min_chars: int = 20) -> list[str]:
+    """Split a long first chunk at a clause so an engine that cannot stream starts sooner."""
+    if not chunks or len(chunks[0]) <= max_chars:
+        return chunks
+    first = chunks[0]
+    cuts = [m for m in _CLAUSE.finditer(first) if m.start() >= min_chars and len(first) - m.end() >= min_chars]
+    if not cuts:
+        return chunks
+    within = [m for m in cuts if m.start() <= max_chars]
+    cut = within[-1] if within else cuts[0]
+    tail = SpeechChunk(first[cut.end() :], getattr(first, "ends_paragraph", False))
+    return [SpeechChunk(first[: cut.start()]), tail, *chunks[1:]]

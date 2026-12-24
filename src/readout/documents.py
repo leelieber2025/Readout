@@ -17,6 +17,7 @@ from readout.encoding import decode_text
 from readout.logutil import get_logger
 
 _DIGITS = re.compile(r"\d+")
+_NOTE_MARK = re.compile(r"^\s*[\[(]?\s*(?:\d{1,4}|[a-z]|[*†‡§]+)\s*[\])]?\s*$")
 
 
 class NoExtractableText(Exception):
@@ -110,6 +111,11 @@ class _XhtmlTextExtractor(HTMLParser):
         self._title_depth = 0
         self._title_parts: list[str] = []
         self._chunks: list[str] = []
+        # Note references: <a epub:type="noteref">, or a superscript link such as <sup><a href="#n1">1</a></sup>.
+        self._links: list[tuple[bool, bool]] = []  # (is note reference, has #fragment)
+        self._sup_depth = 0
+        self._sup_linked = False
+        self._sup_parts: list[str] = []
 
     def handle_starttag(self, tag: str, attrs) -> None:
         lowered = tag.lower()
@@ -121,6 +127,18 @@ class _XhtmlTextExtractor(HTMLParser):
             return
         if self._skip_depth:
             return
+        if lowered == "a":
+            values = {str(name).lower(): value or "" for name, value in attrs}
+            kinds = f"{values.get('epub:type', '')} {values.get('role', '')}".lower().split()
+            is_note = "noteref" in kinds or "doc-noteref" in kinds
+            self._links.append((is_note, "#" in values.get("href", "")))
+            if self._sup_depth and self._links[-1][1]:
+                self._sup_linked = True
+        elif lowered == "sup":
+            if self._sup_depth == 0:
+                self._sup_parts = []
+                self._sup_linked = any(has_fragment for _note, has_fragment in self._links)
+            self._sup_depth += 1
         if lowered in {"h1", "h2"} and not self._heading_parts:
             self._heading_depth += 1
         if lowered in self._BLOCK_TAGS:
@@ -136,6 +154,16 @@ class _XhtmlTextExtractor(HTMLParser):
             return
         if self._skip_depth:
             return
+        if lowered == "a" and self._links:
+            self._links.pop()
+        elif lowered == "sup" and self._sup_depth:
+            self._sup_depth -= 1
+            if self._sup_depth == 0:
+                self._end_sup()
+        elif lowered in self._BLOCK_TAGS and lowered != "br" and self._sup_depth:
+            # Unclosed <sup>: do not swallow the rest of the chapter.
+            self._sup_depth = 0
+            self._end_sup()
         if lowered in {"h1", "h2"} and self._heading_depth > 0:
             self._heading_depth -= 1
         if lowered in self._BLOCK_TAGS:
@@ -147,9 +175,23 @@ class _XhtmlTextExtractor(HTMLParser):
             return
         if self._skip_depth:
             return
+        if any(is_note for is_note, _fragment in self._links):
+            return
+        if self._sup_depth:
+            self._sup_parts.append(data)
+            return
+        self._emit(data)
+
+    def _emit(self, data: str) -> None:
         if self._heading_depth > 0:
             self._heading_parts.append(data)
         self._chunks.append(data)
+
+    def _end_sup(self) -> None:
+        text = "".join(self._sup_parts)
+        self._sup_parts = []
+        if text and not (self._sup_linked and _NOTE_MARK.match(text)):
+            self._emit(text)
 
     @property
     def heading(self) -> str:
@@ -184,7 +226,9 @@ def _epub_chapters(path: Path, *, clean_pdf: bool) -> list[Chapter]:
         opf_root = ET.fromstring(archive.read(opf_path))
 
         manifest: dict[str, tuple[str, str]] = {}
+        nav_ids: set[str] = set()
         spine_ids: list[str] = []
+        auxiliary_ids: set[str] = set()
         for elem in opf_root.iter():
             tag = elem.tag.rsplit("}", 1)[-1]
             if tag == "item":
@@ -193,10 +237,19 @@ def _epub_chapters(path: Path, *, clean_pdf: bool) -> list[Chapter]:
                 media = elem.attrib.get("media-type", "")
                 if item_id and href:
                     manifest[item_id] = (href, media)
+                    if "nav" in elem.attrib.get("properties", "").split():
+                        nav_ids.add(item_id)
             elif tag == "itemref":
                 idref = elem.attrib.get("idref", "")
                 if idref:
                     spine_ids.append(idref)
+                    if elem.attrib.get("linear", "").strip().lower() == "no":
+                        auxiliary_ids.add(idref)
+
+        # Leave out the table of contents and pages outside the reading order,
+        # unless the book has nothing else.
+        main_ids = [item for item in spine_ids if item not in nav_ids and item not in auxiliary_ids]
+        spine_ids = main_ids or spine_ids
 
         chapters: list[Chapter] = []
         missing_items: list[str] = []

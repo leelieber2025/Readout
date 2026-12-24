@@ -13,10 +13,12 @@ from pathlib import Path
 
 from readout import __version__
 from readout.config import SPEED_PRESETS, Config, load_config, save_config
+from readout.engines.kitten import kitten_voice_catalog
 from readout.engines.kokoro_voices import kokoro_voice_catalog
-from readout.engines.phonon import phonon_voice_catalog
+from readout.engines.phonon import effective_speed, phonon_voice_catalog
 from readout.engines.providers import choose_providers, provider_label
 from readout.logutil import get_logger, log_path, logged_thread
+from readout.model_pins import OPTIONAL_ENGINES, format_engine_notice
 from readout.paths import model_root
 from readout.runtime import open_engine
 from readout.speaker import Speaker, render_to_wav
@@ -40,6 +42,17 @@ def _message_box(text: str, title: str = "ReadOut") -> None:
 
     bind()
     user32.MessageBoxW(None, text, title, 0x00000040)
+
+
+def _confirm_box(text: str, title: str = "ReadOut") -> bool:
+    """Return True if the user clicks OK (or when running headless off Windows)."""
+    if sys.platform != "win32":
+        return True
+    from readout.winapi import bind, user32
+
+    bind()
+    # MB_OKCANCEL (0x1) | MB_ICONINFORMATION (0x40); IDOK == 1.
+    return int(user32.MessageBoxW(None, text, title, 0x00000041)) == 1
 
 
 def _already_running() -> bool:
@@ -112,7 +125,13 @@ class App:
         self._pending_models_lock = threading.Lock()
         self._pending_download_engines: set[str] = set()
         self._convert_lock = threading.Lock()
-        self._model_lines = ["Phonon 31M: not checked", "Kokoro 82M fp32: not checked"]
+        self._model_lines = [
+            "Phonon 31M: not checked",
+            "Kokoro 82M fp32: not checked",
+            "Kitten TTS 2 Mini: not checked",
+            "Phonon 13.3M (CC BY-NC): not checked",
+            "Phonon 40M (CC BY-NC): not checked",
+        ]
         self._model_cancel = threading.Event()
         self._convert_cancel = threading.Event()
         self._convert_thread: threading.Thread | None = None
@@ -122,8 +141,12 @@ class App:
         self.status = {
             "phonon": "Phonon 31M · loading on first use",
             "kokoro": "Kokoro 82M fp32 · not loaded",
+            "kitten": "Kitten TTS 2 Mini int8 · not loaded",
+            "phonon13": "Phonon 13.3M · optional (CC BY-NC)",
+            "phonon40": "Phonon 40M · optional (CC BY-NC)",
         }
         self._last_clipboard = ""
+        self._speed_notice: tuple[str, float] | None = None
         self._icon = None
         self._icons: dict[str, object] = {}
         self._win: WinLoop | None = None
@@ -139,11 +162,24 @@ class App:
 
     def _voice_catalog(self, engine_name: str | None = None):
         name = engine_name or self.config.engine
-        if name == "phonon":
+        if name in {"phonon", "phonon13", "phonon40"}:
             return phonon_voice_catalog(model_root(self.home) / "phonon" / "voices.en.jsonl")
         if name == "kokoro":
             return kokoro_voice_catalog()
+        if name == "kitten":
+            return kitten_voice_catalog()
         return []
+
+    def _confirm_optional_download(self, engine_name: str) -> bool:
+        """Show the non-commercial / gated notice before downloading an optional engine."""
+        notice = format_engine_notice(engine_name)
+        if not notice:
+            return True
+        self._notify(notice)
+        return _confirm_box(
+            notice + "\n\nClick OK to attempt downloading now (requires HF_TOKEN), or Cancel to import files later.",
+            "ReadOut · Optional Model License Notice",
+        )
 
     def _update_menu(self) -> None:
         icon = self._icon
@@ -215,9 +251,12 @@ class App:
             self.speaker.stop()
         if self._win is not None:
             self._win.suppress_clipboard(0.9)
-        text = copy_selection_to_clipboard().strip()
+        text = copy_selection_to_clipboard(hwnd=self._win.hwnd if self._win is not None else None).strip()
+        if self._win is not None:
+            # Putting the earlier clipboard content back also raises an update.
+            self._win.suppress_clipboard(0.5)
         if not text:
-            self._notify("No selected text copied")
+            self._notify("No selected text found")
             return
         if self._win is not None:
             self._win.mark_clipboard_seen(text)
@@ -269,6 +308,9 @@ class App:
         if not engine_ready(self.home, engine_name):
             if self._models_lock.locked():
                 self._notify(f"Downloading {engine_name} model, please wait...")
+            elif engine_name in OPTIONAL_ENGINES:
+                if self._confirm_optional_download(engine_name):
+                    self._async("readout-models", lambda: self._download_models(engines=(engine_name,)))
             else:
                 self._notify(f"{engine_name} model is not ready. Downloading now...")
                 self._async("readout-models", lambda: self._download_models(engines=(engine_name,)))
@@ -278,6 +320,7 @@ class App:
         except Exception as exc:
             self._notify(f"Could not load {engine_name}: {exc}")
             return
+        self._warn_if_speed_is_limited(engine_name)
         self.status[engine_name] = engine.device_summary()
         get_logger().info("device: %s", self.status[engine_name])
         self._last_clipboard = text.strip()
@@ -290,6 +333,15 @@ class App:
             repeat=self.config.repeat,
         )
         self._notify(f"Reading with {engine.label} · {voice}", always=False)
+
+    def _warn_if_speed_is_limited(self, engine_name: str) -> None:
+        """Say once when config.json asks Phonon for a speed that it cannot reach."""
+        speed = self.config.speed
+        used = effective_speed(speed) if engine_name.startswith("phonon") else speed
+        if used == speed or self._speed_notice == (engine_name, speed):
+            return
+        self._speed_notice = (engine_name, speed)
+        self._notify(f"Phonon supports up to {used:g}×; {speed:g}× is read at {used:g}×")
 
     def export_clipboard_to_wav(self) -> None:
         if not self._exporting.acquire(blocking=False):
@@ -350,8 +402,15 @@ class App:
         gc.collect()
         self._update_menu()
         if not engine_ready(self.home, name):
-            self._notify(f"Engine: {name} (downloading model...)")
-            self._async(f"readout-models-{name}", lambda: self._download_models(engines=(name,)))
+            if name in OPTIONAL_ENGINES:
+                if self._confirm_optional_download(name):
+                    self._notify(f"Engine: {name} (downloading model...)")
+                    self._async(f"readout-models-{name}", lambda: self._download_models(engines=(name,)))
+                else:
+                    self._notify(f"Engine: {name} (not downloaded — import files or set HF_TOKEN)")
+            else:
+                self._notify(f"Engine: {name} (downloading model...)")
+                self._async(f"readout-models-{name}", lambda: self._download_models(engines=(name,)))
         else:
             self._notify(f"Engine: {name}")
 
@@ -424,10 +483,14 @@ class App:
         *,
         engines: tuple[str, ...] | list[str] | None = None,
     ) -> None:
-        if not self._models_lock.acquire(blocking=False):
+        # Try the lock and join the queue as one step. _release_models does the reverse
+        # as one step, so a request is either started here or seen there.
+        with self._pending_models_lock:
+            started = self._models_lock.acquire(blocking=False)
+            if not started and engines is not None:
+                self._pending_download_engines.update(engines)
+        if not started:
             if engines is not None:
-                with self._pending_models_lock:
-                    self._pending_download_engines.update(engines)
                 self._notify("Queued model download after current download finishes")
             else:
                 self._notify("A model download or import is already in progress")
@@ -468,14 +531,20 @@ class App:
             get_logger().exception("model download failed")
             self._notify(f"Model download failed: {exc}")
         finally:
-            with self._pending_models_lock:
-                if self._pending_download_engines and not self._quitting and not self._model_cancel.is_set():
-                    next_engines = tuple(sorted(self._pending_download_engines))
-                    self._pending_download_engines.clear()
-            self._models_lock.release()
+            next_engines = self._release_models()
             self._refresh_model_status()
         if next_engines:
             self._download_models(force=False, engines=next_engines)
+
+    def _release_models(self) -> tuple[str, ...]:
+        """Release the models lock and return the engines that were queued meanwhile."""
+        with self._pending_models_lock:
+            queued: tuple[str, ...] = ()
+            if not self._quitting and not self._model_cancel.is_set():
+                queued = tuple(sorted(self._pending_download_engines))
+                self._pending_download_engines.clear()
+            self._models_lock.release()
+        return queued
 
     def _import_models(self) -> None:
         if not self._models_lock.acquire(blocking=False):
@@ -483,18 +552,21 @@ class App:
             return
         from readout.models import import_model_folder
 
+        next_engines: tuple[str, ...] = ()
         try:
             folder = choose_folder("Choose a folder that contains model files")
-            if folder is None:
-                return
-            copied = import_model_folder(folder, self.home)
-            self._notify("Imported " + ", ".join(copied))
+            # No early return: engines queued meanwhile are started below.
+            if folder is not None:
+                copied = import_model_folder(folder, self.home)
+                self._notify("Imported " + ", ".join(copied))
         except Exception as exc:
             get_logger().exception("model import failed")
             self._notify(f"Model import failed: {exc}")
         finally:
-            self._models_lock.release()
+            next_engines = self._release_models()
             self._refresh_model_status()
+        if next_engines:
+            self._download_models(force=False, engines=next_engines)
 
     def _remember_output_dir(self, folder: Path) -> None:
         self.config.convert_output_dir = str(folder)
@@ -541,7 +613,7 @@ class App:
             self._notify(f"Document conversion failed: {exc}")
 
     def _convert_worker(self, paths: list[Path], output_parent: Path) -> None:
-        from readout.convert import convert_document, plan_output_dirs
+        from readout.convert import ConversionIncomplete, convert_document, plan_output_dirs
         from readout.documents import NoExtractableText
         from readout.models import engine_ready
 
@@ -585,6 +657,9 @@ class App:
                         self._notify(f"Conversion cancelled ({len(written)} MP3 file(s) written)")
                         break
                     self._notify(f"{path.name}: {len(written)} MP3 file(s)")
+                except ConversionIncomplete as exc:
+                    logger.warning("%s: %s", path.name, exc)
+                    self._notify(f"{path.name}: {exc}")
                 except NoExtractableText as exc:
                     self._notify(f"{path.name}: {exc}")
                 except Exception as exc:
@@ -638,7 +713,13 @@ class App:
         except OSError:
             logger.exception("could not refresh the Windows Run key")
         try:
-            self._download_models(force=False, engines=(self.config.engine,))
+            from readout.models import engine_ready
+
+            if self.config.engine in OPTIONAL_ENGINES and not engine_ready(self.home, self.config.engine):
+                # Never auto-download non-commercial / gated engines silently on startup.
+                self._refresh_model_status()
+            else:
+                self._download_models(force=False, engines=(self.config.engine,))
         except Exception:
             logger.exception("startup model download failed")
         try:
@@ -697,6 +778,9 @@ class App:
             for name, label in (
                 ("phonon", "Phonon 31M (default quality)"),
                 ("kokoro", "Kokoro 82M fp32"),
+                ("kitten", "Kitten TTS 2 Mini (int8)"),
+                ("phonon13", "Phonon 13.3M (CC BY-NC · optional)"),
+                ("phonon40", "Phonon 40M (CC BY-NC · optional)"),
             ):
                 yield item(
                     label,
@@ -738,6 +822,9 @@ class App:
         def device_menu():
             yield item(self.status.get("phonon", "Phonon"), None, enabled=False)
             yield item(self.status.get("kokoro", "Kokoro"), None, enabled=False)
+            yield item(self.status.get("kitten", "Kitten TTS 2 Mini"), None, enabled=False)
+            if self.config.engine in OPTIONAL_ENGINES:
+                yield item(self.status.get(self.config.engine, self.config.engine), None, enabled=False)
             yield item(
                 f"Kokoro preference: {self.config.kokoro_provider}",
                 None,
@@ -850,15 +937,18 @@ class App:
             lambda icon, _item: self._async("readout-startup", self.toggle_startup),
             checked=lambda _item: self.startup_enabled(),
         )
+        def _repair_current() -> None:
+            current = self.config.engine
+            if current in OPTIONAL_ENGINES and not self._confirm_optional_download(current):
+                return
+            self._download_models(True, engines=(current,))
+
         def models_menu():
             for line in self._model_lines:
                 yield item(line, None, enabled=False)
             yield item(
                 "Re-download / repair",
-                lambda icon, _item: self._async(
-                    "readout-models",
-                    lambda: self._download_models(True, engines=(self.config.engine,)),
-                ),
+                lambda icon, _item: self._async("readout-models", _repair_current),
             )
             yield item(
                 "Import model files from folder...",
@@ -873,8 +963,16 @@ class App:
         yield item("Device", pystray.Menu(device_menu))
         yield item("Files & logs", pystray.Menu(tools_menu))
         yield item(
-            f"Hotkeys: {self.config.hotkey_read} read · {self.config.hotkey_selection} select · "
-            f"{self.config.hotkey_pause} pause · {self.config.hotkey_stop} stop",
+            "Hotkeys: "
+            + " · ".join(
+                f"{spec or 'off'} {what}"
+                for spec, what in (
+                    (self.config.hotkey_read, "read"),
+                    (self.config.hotkey_selection, "select"),
+                    (self.config.hotkey_pause, "pause"),
+                    (self.config.hotkey_stop, "stop"),
+                )
+            ),
             None,
             enabled=False,
         )
@@ -901,6 +999,8 @@ class App:
             convert_thread.join(timeout=5.0)
         if self._win is not None:
             self._win.close()
+        # Leaving while a thread is inside ONNX Runtime can crash on exit.
+        self.speaker.wait_for_synthesis(timeout=8.0)
         icon.stop()
         _release_mutex()
 
@@ -925,6 +1025,7 @@ class App:
             on_prev=self.prev_sentence,
             on_next=self.next_sentence,
             on_hotkey_failed=self._on_hotkey_failed,
+            clipboard_wanted=lambda: self.config.auto_read_on_copy,
         )
         self._win.start()
         logged_thread(self._preload, name="readout-preload").start()

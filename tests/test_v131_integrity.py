@@ -175,9 +175,14 @@ class SpeakerLifecycleIntegrityTests(unittest.TestCase):
         # All 3 chunks submitted (chunk_index=2), but audio device is still playing chunk 0!
         self.assertEqual(submitted, [0, 1, 2])
         self.assertTrue(speaker.skip_next())
+        deadline = time.monotonic() + 2.0
+        while len(submitted) < 4 and time.monotonic() < deadline:
+            time.sleep(0.01)
         speaker.stop()
         # Should have jumped from played chunk 0 -> chunk 1 ("Second."), NOT stopped at end!
-        self.assertGreaterEqual(restarted_with.count("Second."), 2)
+        self.assertEqual(submitted[3], 1)
+        # Its audio was ready, so it came from the cache.
+        self.assertEqual(restarted_with.count("Second."), 1)
 
 
 class OutputCollisionAndEpubUriTests(unittest.TestCase):

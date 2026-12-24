@@ -19,8 +19,15 @@ DEFAULT_PAUSE_HOTKEY = "ctrl+alt+p"
 DEFAULT_STOP_HOTKEY = "ctrl+alt+s"
 DEFAULT_PREV_HOTKEY = "ctrl+alt+left"
 DEFAULT_NEXT_HOTKEY = "ctrl+alt+right"
-ENGINES = ("phonon", "kokoro")
-SPEED_PRESETS = (0.75, 0.9, 1.0, 1.15, 1.3, 1.5)
+ENGINES = ("phonon", "kokoro", "kitten", "phonon13", "phonon40")
+DEFAULT_VOICES: dict[str, str] = {
+    "phonon": "Easton",
+    "kokoro": "af_heart",
+    "kitten": "eleanor",
+    "phonon13": "Easton",
+    "phonon40": "Easton",
+}
+SPEED_PRESETS = (0.5, 0.6, 0.7, 0.75, 0.8, 0.9, 1.0, 1.15, 1.3, 1.5)
 SPEED_MIN = 0.5
 SPEED_MAX = 2.0
 KOKORO_PROVIDERS = ("auto", "directml", "cpu")
@@ -30,9 +37,7 @@ KOKORO_PROVIDERS = ("auto", "directml", "cpu")
 class Config:
     version: int = CONFIG_VERSION
     engine: str = "phonon"
-    voices: dict[str, str] = field(
-        default_factory=lambda: {"phonon": "Easton", "kokoro": "af_heart"}
-    )
+    voices: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_VOICES))
     speed: float = 1.0
     auto_read_on_copy: bool = False
     clean_pdf_text: bool = True
@@ -49,9 +54,7 @@ class Config:
     repeat: bool = False
 
     def voice_for(self, engine: str) -> str:
-        return self.voices.get(engine) or (
-            "Easton" if engine == "phonon" else "af_heart"
-        )
+        return self.voices.get(engine) or DEFAULT_VOICES.get(engine, "Easton")
 
     def to_dict(self) -> dict:
         return {
@@ -99,11 +102,19 @@ def _parse_bool(value: object, default: bool) -> bool:
     return default
 
 
+def _hotkey(data: dict, name: str, default: str) -> str:
+    """An empty string turns the hotkey off. A missing or null entry uses the default."""
+    value = data.get(name)
+    if value is None:
+        return default
+    return str(value).strip().lower()
+
+
 def config_from_dict(data: dict) -> Config:
     voices = data.get("voices") if isinstance(data.get("voices"), dict) else {}
     clean_voices = {
-        "phonon": str(voices.get("phonon") or "Easton"),
-        "kokoro": str(voices.get("kokoro") or "af_heart"),
+        name: str(voices.get(name) or default)
+        for name, default in DEFAULT_VOICES.items()
     }
     engine = str(data.get("engine") or "phonon")
     if engine not in ENGINES:
@@ -111,12 +122,12 @@ def config_from_dict(data: dict) -> Config:
     provider = str(data.get("kokoro_provider") or "auto").lower()
     if provider not in KOKORO_PROVIDERS:
         provider = "auto"
-    read_key = str(data.get("hotkey_read") or DEFAULT_READ_HOTKEY).strip().lower()
-    selection_key = str(data.get("hotkey_selection") or DEFAULT_SELECTION_HOTKEY).strip().lower()
-    pause_key = str(data.get("hotkey_pause") or DEFAULT_PAUSE_HOTKEY).strip().lower()
-    stop_key = str(data.get("hotkey_stop") or DEFAULT_STOP_HOTKEY).strip().lower()
-    prev_key = str(data.get("hotkey_prev") or DEFAULT_PREV_HOTKEY).strip().lower()
-    next_key = str(data.get("hotkey_next") or DEFAULT_NEXT_HOTKEY).strip().lower()
+    read_key = _hotkey(data, "hotkey_read", DEFAULT_READ_HOTKEY)
+    selection_key = _hotkey(data, "hotkey_selection", DEFAULT_SELECTION_HOTKEY)
+    pause_key = _hotkey(data, "hotkey_pause", DEFAULT_PAUSE_HOTKEY)
+    stop_key = _hotkey(data, "hotkey_stop", DEFAULT_STOP_HOTKEY)
+    prev_key = _hotkey(data, "hotkey_prev", DEFAULT_PREV_HOTKEY)
+    next_key = _hotkey(data, "hotkey_next", DEFAULT_NEXT_HOTKEY)
     output_dir = data.get("convert_output_dir") or ""
     if not isinstance(output_dir, str):
         output_dir = str(output_dir)
@@ -128,12 +139,12 @@ def config_from_dict(data: dict) -> Config:
         auto_read_on_copy=_parse_bool(data.get("auto_read_on_copy", False), False),
         clean_pdf_text=_parse_bool(data.get("clean_pdf_text", True), True),
         notify_on_read=_parse_bool(data.get("notify_on_read", False), False),
-        hotkey_read=read_key or DEFAULT_READ_HOTKEY,
-        hotkey_selection=selection_key or DEFAULT_SELECTION_HOTKEY,
-        hotkey_pause=pause_key or DEFAULT_PAUSE_HOTKEY,
-        hotkey_stop=stop_key or DEFAULT_STOP_HOTKEY,
-        hotkey_prev=prev_key or DEFAULT_PREV_HOTKEY,
-        hotkey_next=next_key or DEFAULT_NEXT_HOTKEY,
+        hotkey_read=read_key,
+        hotkey_selection=selection_key,
+        hotkey_pause=pause_key,
+        hotkey_stop=stop_key,
+        hotkey_prev=prev_key,
+        hotkey_next=next_key,
         kokoro_provider=provider,
         convert_output_dir=output_dir.strip(),
         convert_merge_mp3=_parse_bool(data.get("convert_merge_mp3", False), False),

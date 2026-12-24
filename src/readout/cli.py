@@ -7,8 +7,9 @@ import sys
 from pathlib import Path
 
 from readout import __version__
-from readout.config import load_config
+from readout.config import ENGINES, load_config
 from readout.logutil import setup_logging
+from readout.model_pins import OPTIONAL_ENGINES, format_engine_notice
 from readout.paths import detect_home, enable_offline_runtime
 from readout.player import make_player
 from readout.runtime import open_engine
@@ -22,7 +23,7 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Read English clipboard text aloud. With no flags on Windows, start the tray app.",
     )
     parser.add_argument("--home", help="Portable folder (config and models). Defaults to the program folder.")
-    parser.add_argument("--engine", choices=("phonon", "kokoro"))
+    parser.add_argument("--engine", choices=ENGINES)
     parser.add_argument("--voice")
     parser.add_argument("--speed", type=float)
     parser.add_argument("--provider", choices=("auto", "directml", "cpu"), help="Kokoro device preference")
@@ -76,9 +77,34 @@ def _show_drop_summary(written_count: int, parent: Path, errors: list[str]) -> N
         _message_box(f"Converted {written_count} MP3 file(s) to:\n{parent}", "ReadOut")
 
 
-def _convert_cli(files: list[str], out: str | None, interactive: bool) -> int:
+def _known_voice(home: Path, engine: str, wanted: str) -> str:
+    """Match ``wanted`` to the engine's voices, ignoring case. ValueError when there is none."""
+    from readout.engines.kitten import kitten_voice_catalog
+    from readout.engines.kokoro_voices import kokoro_voice_catalog
+    from readout.engines.phonon import phonon_voice_catalog
+    from readout.paths import model_root
+
+    if engine == "kokoro":
+        voices = kokoro_voice_catalog()
+    elif engine == "kitten":
+        voices = kitten_voice_catalog()
+    else:
+        voices = phonon_voice_catalog(model_root(home) / "phonon" / "voices.en.jsonl")
+    for info in voices:
+        if info.id.casefold() == wanted.casefold():
+            return info.id
+    raise ValueError(f"unknown {engine} voice: {wanted} (see --list-voices --engine {engine})")
+
+
+def _convert_cli(files: list[str], out: str | None, interactive: bool, options=None) -> int:
     from readout.config import save_config
-    from readout.convert import convert_document, default_output_parent, plan_output_dirs
+    from readout.convert import (
+        ConversionIncomplete,
+        ConvertOptions,
+        convert_document,
+        default_output_parent,
+        plan_output_dirs,
+    )
     from readout.documents import NoExtractableText
     from readout.logutil import get_logger
     from readout.models import engine_ready, ensure_models
@@ -88,6 +114,11 @@ def _convert_cli(files: list[str], out: str | None, interactive: bool) -> int:
     setup_logging(home)
     logger = get_logger()
     config = load_config(home / "config.json")
+    options = options or ConvertOptions()
+    # Flags apply to this run only. Nothing here is saved to config.json.
+    engine_name = options.engine or config.engine
+    speed = config.speed if options.speed is None else options.speed
+    merge = config.convert_merge_mp3 if options.merge is None else options.merge
     sources = [Path(item) for item in files]
     if interactive:
         if sys.platform != "win32":
@@ -112,17 +143,27 @@ def _convert_cli(files: list[str], out: str | None, interactive: bool) -> int:
     total_written = 0
     errors: list[str] = []
     try:
+        if engine_name in OPTIONAL_ENGINES and not engine_ready(home, engine_name):
+            notice = format_engine_notice(engine_name)
+            if notice:
+                print(notice, file=sys.stderr)
         try:
-            ensure_models(home, engines=(config.engine,))
+            ensure_models(home, engines=(engine_name,))
         except Exception as exc:
             logger.warning("ensure_models during convert: %s", exc)
             print(exc, file=sys.stderr)
-            if not engine_ready(home, config.engine):
-                logger.error("engine %s is not ready for conversion", config.engine)
-                errors.append(f"{config.engine} model is not ready: {exc}")
+            if not engine_ready(home, engine_name):
+                logger.error("engine %s is not ready for conversion", engine_name)
+                errors.append(f"{engine_name} model is not ready: {exc}")
                 return 0 if interactive else 1
-        engine = open_engine(home, config.engine, config.kokoro_provider)
-        voice = config.voice_for(config.engine)
+        voice = config.voice_for(engine_name)
+        if options.voice:
+            try:
+                voice = _known_voice(home, engine_name, options.voice)
+            except ValueError as exc:
+                print(exc, file=sys.stderr)
+                return 2
+        engine = open_engine(home, engine_name, config.kokoro_provider)
         output_dirs = plan_output_dirs(sources, parent)
         code = 0
         for path in sources:
@@ -138,16 +179,24 @@ def _convert_cli(files: list[str], out: str | None, interactive: bool) -> int:
                     path,
                     engine,
                     voice,
-                    config.speed,
+                    speed,
                     clean_pdf=config.clean_pdf_text,
                     progress=_progress if interactive else None,
                     output_parent=parent,
                     output_dir=output_dirs[path],
-                    merge=config.convert_merge_mp3,
+                    merge=merge,
                 )
                 total_written += len(written)
                 for item in written:
                     print(item)
+            except ConversionIncomplete as exc:
+                total_written += len(exc.written)
+                for item in exc.written:
+                    print(item)
+                logger.warning("%s: %s", path.name, exc)
+                print(f"{path.name}: {exc}", file=sys.stderr)
+                errors.append(f"{path.name}: {exc}")
+                code = 1
             except NoExtractableText as exc:
                 logger.warning("conversion skipped (%s): %s", path.name, exc)
                 print(f"{path.name}: {exc}", file=sys.stderr)
@@ -175,10 +224,11 @@ def main(argv: list[str] | None = None) -> int:
     from readout.sslutil import configure_ssl
 
     configure_ssl()
-    from readout.convert import parse_convert_invocation
+    from readout.convert import parse_convert_invocation, split_convert_options
 
     incoming = list(sys.argv[1:] if argv is None else argv)
     try:
+        incoming, options = split_convert_options(incoming)
         conversion = parse_convert_invocation(incoming)
     except ValueError as exc:
         print(exc, file=sys.stderr)
@@ -188,7 +238,7 @@ def main(argv: list[str] | None = None) -> int:
         if not files:
             print("No documents to convert.", file=sys.stderr)
             return 2
-        return _convert_cli(files, out, interactive)
+        return _convert_cli(files, out, interactive, options)
     args = _build_parser().parse_args(incoming)
     if args.version:
         print(__version__)

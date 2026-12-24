@@ -10,8 +10,64 @@ class PinnedFile:
     size: int
     engine: str
 
+
+@dataclass(frozen=True)
+class EngineNotice:
+    engine: str
+    label: str
+    license: str
+    repo_url: str
+    gated: bool = False
+    non_commercial: bool = False
+
+
 PHONON_REVISION = '92741c5b07d085ff840e26fea8ce43110b87852f'
+PHONON13_REVISION = 'fb260bbbc18775db0b85c2b736fa03b855787e84'
+PHONON40_REVISION = 'fa0a6254060d144705ae14717075f287a2472001'
+KITTEN_REVISION = '8e89ae2a718ee4bb893c67d67657e520e6112faf'
 VOICES_REVISION = 'da6c9ec0d47be8df5c87c730a3aa97187f3229c3'
+
+# Non-commercial / gated engines that are never downloaded automatically.
+ENGINE_NOTICES: dict[str, EngineNotice] = {
+    'phonon13': EngineNotice(
+        engine='phonon13',
+        label='Phonon 13.3M',
+        license='CC BY-NC 4.0 (non-commercial use only)',
+        repo_url='https://huggingface.co/gradium/phonon-13.3m-en',
+        gated=True,
+        non_commercial=True,
+    ),
+    'phonon40': EngineNotice(
+        engine='phonon40',
+        label='Phonon 40M',
+        license='CC BY-NC 4.0 (non-commercial use only)',
+        repo_url='https://huggingface.co/gradium/phonon-40m-en',
+        gated=True,
+        non_commercial=True,
+    ),
+}
+OPTIONAL_ENGINES: frozenset[str] = frozenset(ENGINE_NOTICES)
+PUBLIC_ENGINES: tuple[str, ...] = ('phonon', 'kokoro', 'kitten')
+
+
+def engine_notice(engine: str) -> EngineNotice | None:
+    return ENGINE_NOTICES.get(engine)
+
+
+def format_engine_notice(engine: str) -> str | None:
+    notice = ENGINE_NOTICES.get(engine)
+    if notice is None:
+        return None
+    parts = [
+        f'{notice.label} is released under {notice.license} and is not downloaded automatically.',
+    ]
+    if notice.gated:
+        parts.append(
+            f'To use it, accept the license at {notice.repo_url} and either set HF_TOKEN '
+            'before downloading, or download the model files manually and use '
+            '"Models -> Import model files from folder...".'
+        )
+    return '\n\n'.join(parts)
 # voices.jsonl at VOICES_REVISION. English rows become voices.en.jsonl (the 1.1.0 catalog).
 VOICES_JSONL_RELPATH = 'phonon/voices.jsonl'
 VOICES_JSONL_SHA256 = '874f34998ce581b94f2b8912aa015639f52b5fd62eba3ba11e1b64dcaed7d802'
@@ -66,4 +122,18 @@ FILES: tuple[PinnedFile, ...] = (
     PinnedFile('phonon/voices/QXNr0SvkukLB4wPq.safetensors', 'https://huggingface.co/gradium/phonon-voices/resolve/da6c9ec0d47be8df5c87c730a3aa97187f3229c3/voices/QXNr0SvkukLB4wPq.safetensors', 'f390c09f5e279c0f2171995a534b92f5ca5c83443906879da68fc27445f89d89', 256136, 'phonon'),
     PinnedFile('kokoro/kokoro-v1.0.onnx', 'https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.0.onnx', 'beb0d1848dee9a49da392cc3df26958d46cfa35d321edf434f52949153f0df3a', 325505369, 'kokoro'),
     PinnedFile('kokoro/voices-v1.0.bin', 'https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin', 'bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d', 28214398, 'kokoro'),
+    PinnedFile('kitten/kitten_tts_2_mini.onnx', 'https://huggingface.co/KittenML/kitten-tts-2-mini/resolve/8e89ae2a718ee4bb893c67d67657e520e6112faf/kitten_tts_2_mini.onnx', 'fa821c1cdd8f7fbfdbd5d1cae0a767673871d62696b85af7db059a9bd26b42d2', 82711386, 'kitten'),
+    PinnedFile('kitten/voices_en.npz', 'https://huggingface.co/KittenML/kitten-tts-2-mini/resolve/8e89ae2a718ee4bb893c67d67657e520e6112faf/voices_en.npz', '5c18573d075f53f6f218c2056dfc84ad10e976e81e23d55e5a7a6adc6e9135a4', 5747328, 'kitten'),
+    PinnedFile('kitten/vocab.json', 'https://huggingface.co/KittenML/kitten-tts-2-mini/resolve/8e89ae2a718ee4bb893c67d67657e520e6112faf/vocab.json', 'b007200ac2a7973ac25c509f8346815076b9d9f33758cb0bfe4de99e2f58f851', 1324, 'kitten'),
+    PinnedFile('kitten/config.json', 'https://huggingface.co/KittenML/kitten-tts-2-mini/resolve/8e89ae2a718ee4bb893c67d67657e520e6112faf/config.json', 'fb960637bf495a6cd363044ca4fb5d358cb7eba7fb3eb233c1914455f64e72fa', 18475, 'kitten'),
+    PinnedFile('phonon13/model.q8.gguf', 'https://huggingface.co/gradium/phonon-13.3m-en/resolve/fb260bbbc18775db0b85c2b736fa03b855787e84/model.q8.gguf', '76451f2ac8c4657c77ecb6001ac8679e36fb1c3b443081edda525a59c9be0923', 22149792, 'phonon13'),
+    PinnedFile('phonon13/config.json', 'https://huggingface.co/gradium/phonon-13.3m-en/resolve/fb260bbbc18775db0b85c2b736fa03b855787e84/config.json', '', 4342, 'phonon13'),
+    PinnedFile('phonon13/tokenizer.json', 'https://huggingface.co/gradium/phonon-13.3m-en/resolve/fb260bbbc18775db0b85c2b736fa03b855787e84/tokenizer.json', '', 275519, 'phonon13'),
+    PinnedFile('phonon13/tokenizer.model', 'https://huggingface.co/gradium/phonon-13.3m-en/resolve/fb260bbbc18775db0b85c2b736fa03b855787e84/tokenizer.model', '82e4572006d64d483317074c22c368e87779640b6f3a9dcd07b7caae32b030ce', 65045, 'phonon13'),
+    PinnedFile('phonon13/default-voice.safetensors', 'https://huggingface.co/gradium/phonon-13.3m-en/resolve/fb260bbbc18775db0b85c2b736fa03b855787e84/default-voice.safetensors', '6b3da6e2d796a20c51af892c482bd6509fb88267a221aff83c870843dee2a123', 256136, 'phonon13'),
+    PinnedFile('phonon40/model.q8.gguf', 'https://huggingface.co/gradium/phonon-40m-en/resolve/fa0a6254060d144705ae14717075f287a2472001/model.q8.gguf', 'f6acc8f43cb296be31341b4428a6f01b6402659cd0039b624c4aea224936cf95', 74553568, 'phonon40'),
+    PinnedFile('phonon40/config.json', 'https://huggingface.co/gradium/phonon-40m-en/resolve/fa0a6254060d144705ae14717075f287a2472001/config.json', '', 4634, 'phonon40'),
+    PinnedFile('phonon40/tokenizer.json', 'https://huggingface.co/gradium/phonon-40m-en/resolve/fa0a6254060d144705ae14717075f287a2472001/tokenizer.json', '', 277967, 'phonon40'),
+    PinnedFile('phonon40/tokenizer.model', 'https://huggingface.co/gradium/phonon-40m-en/resolve/fa0a6254060d144705ae14717075f287a2472001/tokenizer.model', '82e4572006d64d483317074c22c368e87779640b6f3a9dcd07b7caae32b030ce', 65045, 'phonon40'),
+    PinnedFile('phonon40/default-voice.safetensors', 'https://huggingface.co/gradium/phonon-40m-en/resolve/fa0a6254060d144705ae14717075f287a2472001/default-voice.safetensors', '0de1098d1051686a138d068e83ff09deb5053328bc74ec9541a1fdb90bfc24da', 256136, 'phonon40'),
 )

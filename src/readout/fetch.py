@@ -6,6 +6,7 @@ import hashlib
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Callable
@@ -51,6 +52,13 @@ def _sleep_cancelable(seconds: float, cancel) -> None:
         time.sleep(seconds)
 
 
+def _hf_token_for(url: str) -> str:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if host != "huggingface.co" and not host.endswith(".huggingface.co"):
+        return ""
+    return (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+
+
 def download_verified(
     url: str,
     dest: Path,
@@ -58,14 +66,22 @@ def download_verified(
     progress: Progress | None = None,
     cancel=None,
     retries: int = 4,
+    *,
+    expected_size: int | None = None,
 ) -> None:
-    """Download ``url`` to ``dest``, resuming a ``.part`` file, then check SHA-256."""
+    """Download ``url`` to ``dest``, resuming a ``.part`` file, then verify SHA-256 or size."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.is_file() and sha256_file(dest) == expected_sha256.lower():
+    expected = expected_sha256.lower()
+    if dest.is_file():
         size = dest.stat().st_size
-        if progress:
-            progress(dest.name, size, size)
-        return
+        if expected and sha256_file(dest) == expected:
+            if progress:
+                progress(dest.name, size, size)
+            return
+        if not expected and expected_size is not None and size == expected_size:
+            if progress:
+                progress(dest.name, size, size)
+            return
     part = dest.with_name(dest.name + ".part")
     last: Exception | None = None
     for attempt in range(1, retries + 1):
@@ -73,16 +89,34 @@ def download_verified(
             raise _CancelledError(f"download cancelled: {dest.name}")
         try:
             _transfer(url, part, progress, cancel)
-            digest = sha256_file(part)
-            if digest != expected_sha256.lower():
-                part.unlink(missing_ok=True)
-                raise DownloadError(
-                    f"SHA-256 mismatch for {dest.name}: got {digest}, expected {expected_sha256}"
-                )
+            if expected:
+                digest = sha256_file(part)
+                if digest != expected:
+                    part.unlink(missing_ok=True)
+                    raise DownloadError(
+                        f"SHA-256 mismatch for {dest.name}: got {digest}, expected {expected_sha256}"
+                    )
+            elif expected_size is not None:
+                got_size = part.stat().st_size
+                if got_size != expected_size:
+                    part.unlink(missing_ok=True)
+                    raise DownloadError(
+                        f"size mismatch for {dest.name}: got {got_size}, expected {expected_size}"
+                    )
             os.replace(part, dest)
             return
         except _CancelledError:
             raise
+        except urllib.error.HTTPError as exc:
+            if exc.code in {401, 403}:
+                raise DownloadError(
+                    f"access denied (HTTP {exc.code}) for {dest.name}: "
+                    "accept the model license on Hugging Face and set HF_TOKEN, "
+                    "or import the downloaded files locally"
+                ) from None
+            last = exc
+            if attempt < retries:
+                _sleep_cancelable(min(8, 2 ** (attempt - 1)), cancel)
         except Exception as exc:
             last = exc
             if attempt < retries:
@@ -93,6 +127,9 @@ def download_verified(
 def _transfer(url: str, part: Path, progress: Progress | None, cancel) -> None:
     existing = part.stat().st_size if part.is_file() else 0
     headers = {"User-Agent": USER_AGENT}
+    token = _hf_token_for(url)
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     if existing:
         headers["Range"] = f"bytes={existing}-"
     request = urllib.request.Request(url, headers=headers)

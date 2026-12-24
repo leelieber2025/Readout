@@ -15,7 +15,7 @@ from typing import Callable, Iterator
 import numpy as np
 
 from readout.engines.base import AudioChunk, VoiceInfo
-from readout.engines.dxgi import choose_dml_device_id
+from readout.engines.dxgi import choose_dml_device_id, dml_device_name
 from readout.engines.kokoro_voices import kokoro_lang, kokoro_voice_catalog
 from readout.engines.providers import CPU, DIRECTML, provider_label
 from readout.fetch import sha256_file
@@ -31,6 +31,25 @@ DML_MODEL_SIZE = 325_510_548
 _WARMUP_TEXT = "Hello."
 _WARMUP_VOICE = "af_heart"
 _BENCH_TEXT = "The quick brown fox jumps over the lazy dog."
+
+
+# kokoro-onnx trims each call and pauses only between batches inside that call.
+# ReadOut makes one call per sentence, so it adds the pause itself (at 1x speed).
+_SENTENCE_PAUSE = 0.25
+_PARAGRAPH_PAUSE = 0.5
+_CLAUSE_PAUSE = 0.1
+
+
+def pause_seconds(text: str) -> float:
+    """Silence to leave after ``text``, from its paragraph flag and final punctuation."""
+    if getattr(text, "ends_paragraph", False):
+        return _PARAGRAPH_PAUSE
+    mark = text.rstrip().rstrip("\"'”’)]")[-1:]
+    if mark and mark in ".!?…":
+        return _SENTENCE_PAUSE
+    if mark and mark in ",;:—–":
+        return _CLAUSE_PAUSE
+    return 0.0
 
 
 def load_attempts(preference: str, available: list[str]) -> list[tuple[list[str], bool]]:
@@ -125,6 +144,8 @@ def run_load_attempts(
 class KokoroEngine:
     id = "kokoro"
     label = "Kokoro 82M"
+    # One call returns the whole sentence and cannot be interrupted.
+    whole_sentence = True
 
     def __init__(
         self,
@@ -257,6 +278,20 @@ class KokoroEngine:
         except OSError:
             pass
 
+    @staticmethod
+    def _bench_key(device_id: int) -> str:
+        """Identify this PC. The portable folder may be copied to another one."""
+        import onnxruntime as ort
+
+        parts = (
+            f"dml:{device_id}",
+            dml_device_name(device_id),
+            os.environ.get("PROCESSOR_IDENTIFIER", ""),
+            f"{os.cpu_count() or 0} threads",
+            f"ort {ort.__version__}",
+        )
+        return " | ".join(parts)
+
     def _time_sentence(self, kokoro) -> int:
         start = time.perf_counter()
         kokoro.create(
@@ -287,7 +322,7 @@ class KokoroEngine:
             )
             pref = (self.preference or "auto").lower()
             chosen_dml = choose_dml_device_id() if DIRECTML in self._available else 0
-            bench_key = f"dml:{chosen_dml}"
+            bench_key = self._bench_key(chosen_dml)
             skip_dml_for_speed = False
             if pref == "auto" and DIRECTML in self._available:
                 cached = self._read_bench(bench_key)
@@ -414,6 +449,9 @@ class KokoroEngine:
         audio = np.asarray(samples, dtype=np.float32).reshape(-1)
         if audio.size == 0:
             return None
+        silence = int(pause_seconds(text) / speed * int(sample_rate))
+        if silence:
+            audio = np.concatenate([audio, np.zeros(silence, dtype=np.float32)])
         return AudioChunk(samples=audio, sample_rate=int(sample_rate))
 
     def synthesize(self, text: str, voice: str, speed: float, stop) -> Iterator[AudioChunk]:
@@ -423,9 +461,9 @@ class KokoroEngine:
             return
         with synth_lock:
             chunk = self._synthesize_chunk(text, voice, speed, stop)
-        if stop.is_set() or chunk is None:
-            return
-        yield chunk
+        # Hand over a finished sentence even after a stop: the caller may keep it.
+        if chunk is not None:
+            yield chunk
 
     def _synthesize_chunk(self, text: str, voice: str, speed: float, stop) -> AudioChunk | None:
         if stop.is_set():

@@ -34,6 +34,21 @@ from readout.winapi import (
 SW_HIDE = 0
 CF_UNICODETEXT = 13
 CLIPBOARD_DEBOUNCE_SECONDS = 1.0
+GMEM_MOVEABLE = 0x0002
+# Password managers put one of these beside a secret to keep clipboard monitors away.
+PRIVATE_CLIPBOARD_FORMATS = ("ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore")
+# What is saved and put back around a selection read: text, DIB, files, DIBV5, and the
+# named formats. These are plain memory blocks; GDI handles such as CF_BITMAP are not.
+_SAVED_FORMATS = (CF_UNICODETEXT, 8, 15, 17)
+_SAVED_FORMAT_NAMES = (
+    "HTML Format",
+    "Rich Text Format",
+    "PNG",
+    "CanIncludeInClipboardHistory",
+    "CanUploadToCloudClipboard",
+    *PRIVATE_CLIPBOARD_FORMATS,
+)
+_SAVED_BYTES_MAX = 32 * 1024 * 1024
 
 _VK_CONTROL = 0x11
 _VK_LCONTROL = 0xA2
@@ -107,6 +122,110 @@ def read_clipboard(retries: int = 6, delay: float = 0.02) -> str:
         user32.CloseClipboard()
 
 
+def clipboard_is_private() -> bool:
+    """True when the program that filled the clipboard asked monitors not to read it."""
+    if sys.platform != "win32":
+        return False
+    bind()
+    assert user32 is not None
+    return any(
+        user32.IsClipboardFormatAvailable(user32.RegisterClipboardFormatW(name))
+        for name in PRIVATE_CLIPBOARD_FORMATS
+    )
+
+
+def _open_clipboard(hwnd, retries: int = 6, delay: float = 0.02) -> bool:
+    assert user32 is not None
+    for attempt in range(retries):
+        if user32.OpenClipboard(hwnd):
+            return True
+        if attempt + 1 < retries:
+            time.sleep(delay)
+    return False
+
+
+def save_clipboard(hwnd) -> list[tuple[int, bytes]] | None:
+    """Copy the clipboard's common formats. None when it cannot be put back later."""
+    assert user32 is not None and kernel32 is not None
+    if not _open_clipboard(hwnd):
+        return None
+    try:
+        if user32.CountClipboardFormats() == 0:
+            return []
+        formats = [*_SAVED_FORMATS, *(user32.RegisterClipboardFormatW(name) for name in _SAVED_FORMAT_NAMES)]
+        saved: list[tuple[int, bytes]] = []
+        total = 0
+        for kind in formats:
+            if not kind or not user32.IsClipboardFormatAvailable(kind):
+                continue
+            handle = user32.GetClipboardData(kind)
+            size = int(kernel32.GlobalSize(handle)) if handle else 0
+            if not size:
+                continue
+            total += size
+            if total > _SAVED_BYTES_MAX:
+                return None
+            pointer = kernel32.GlobalLock(handle)
+            if not pointer:
+                continue
+            try:
+                saved.append((kind, ctypes.string_at(pointer, size)))
+            finally:
+                kernel32.GlobalUnlock(handle)
+        return saved or None
+    finally:
+        user32.CloseClipboard()
+
+
+def restore_clipboard(hwnd, saved: list[tuple[int, bytes]], sequence: int) -> bool:
+    """Put ``saved`` back unless something was copied after ``sequence``."""
+    assert user32 is not None and kernel32 is not None
+    if not _open_clipboard(hwnd):
+        return False
+    try:
+        if int(user32.GetClipboardSequenceNumber()) != sequence:
+            return False
+        # Allocate everything before emptying, so a failure leaves the clipboard alone.
+        blocks: list[tuple[int, int]] = []
+        for kind, data in saved:
+            handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+            pointer = kernel32.GlobalLock(handle) if handle else None
+            if not pointer:
+                for _kind, block in blocks:
+                    kernel32.GlobalFree(block)
+                if handle:
+                    kernel32.GlobalFree(handle)
+                return False
+            ctypes.memmove(pointer, data, len(data))
+            kernel32.GlobalUnlock(handle)
+            blocks.append((kind, handle))
+        if not user32.EmptyClipboard():
+            for _kind, block in blocks:
+                kernel32.GlobalFree(block)
+            return False
+        for kind, handle in blocks:
+            # On success the system owns the block.
+            if not user32.SetClipboardData(kind, handle):
+                kernel32.GlobalFree(handle)
+        return True
+    finally:
+        user32.CloseClipboard()
+
+
+def _wait_for_steady_clipboard(quiet: float = 0.04, limit: float = 0.2) -> int:
+    """Some programs fill the clipboard in several steps. Return the last sequence number."""
+    assert user32 is not None
+    deadline = time.monotonic() + limit
+    sequence = int(user32.GetClipboardSequenceNumber())
+    steady_since = time.monotonic()
+    while time.monotonic() < deadline and time.monotonic() - steady_since < quiet:
+        time.sleep(0.01)
+        latest = int(user32.GetClipboardSequenceNumber())
+        if latest != sequence:
+            sequence, steady_since = latest, time.monotonic()
+    return sequence
+
+
 def _key_event(vk: int, *, up: bool = False) -> INPUT:
     event = INPUT()
     event.type = INPUT_KEYBOARD
@@ -121,12 +240,16 @@ def _send_keys(events: list[INPUT]) -> None:
     user32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
 
 
-def copy_selection_to_clipboard(timeout: float = 0.45) -> str:
-    """Release held hotkey modifiers, send Ctrl+C, and return the copied text."""
+def copy_selection_to_clipboard(timeout: float = 0.45, *, hwnd=None) -> str:
+    """Release held hotkey modifiers, send Ctrl+C, and return the copied text.
+
+    With ``hwnd``, a window of this process, the earlier clipboard content is put back.
+    """
     if sys.platform != "win32":
         return ""
     bind()
     assert user32 is not None
+    saved = save_clipboard(hwnd) if hwnd else None
     seq_before = int(user32.GetClipboardSequenceNumber())
 
     # Wait briefly for the user to lift hotkey modifiers, then force-release any
@@ -170,8 +293,11 @@ def copy_selection_to_clipboard(timeout: float = 0.45) -> str:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if int(user32.GetClipboardSequenceNumber()) != seq_before:
-            time.sleep(0.02)
-            return read_clipboard()
+            sequence = _wait_for_steady_clipboard()
+            text = read_clipboard()
+            if saved is not None and not restore_clipboard(hwnd, saved, sequence):
+                get_logger().info("clipboard content was not restored")
+            return text
         time.sleep(0.02)
     return ""
 
@@ -318,6 +444,7 @@ class WinLoop:
         on_prev: Callable[[], None] | None = None,
         on_next: Callable[[], None] | None = None,
         on_hotkey_failed: Callable[[list[str]], None] | None = None,
+        clipboard_wanted: Callable[[], bool] | None = None,
     ) -> None:
         self.read_hotkey = read_hotkey
         self.stop_hotkey = stop_hotkey
@@ -333,6 +460,7 @@ class WinLoop:
         self.on_next = on_next
         self.on_clipboard = on_clipboard
         self.on_hotkey_failed = on_hotkey_failed
+        self.clipboard_wanted = clipboard_wanted
         self._thread = None
         self._thread_id = 0
         self._hwnd = None
@@ -340,6 +468,11 @@ class WinLoop:
         self._ready = threading.Event()
         self._suppress_clipboard_until = 0.0
         self._clipboard = ClipboardDebounce()
+
+    @property
+    def hwnd(self):
+        """The hidden window, or None before it exists."""
+        return self._hwnd
 
     def mark_clipboard_seen(self, text: str) -> None:
         self._clipboard.mark_seen(text, time.monotonic())
@@ -388,8 +521,13 @@ class WinLoop:
                 self._spawn("readout-hotkey-next", self.on_next)
             return 0
         if msg == WM_CLIPBOARDUPDATE:
+            if self.clipboard_wanted is not None and not self.clipboard_wanted():
+                return 0
             now = time.monotonic()
             if now < self._suppress_clipboard_until:
+                return 0
+            if clipboard_is_private():
+                get_logger().info("skipped clipboard content marked as private")
                 return 0
             text = read_clipboard()
             if text and self._clipboard.accept(text, now):

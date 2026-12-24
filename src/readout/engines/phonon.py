@@ -23,6 +23,17 @@ from readout.logutil import get_logger
 QUANT = "q8_0"
 
 
+SPEED_MIN = 0.5
+SPEED_MAX = 1.5
+
+
+def effective_speed(speed: float) -> float:
+    """The speed Phonon really uses. Its duration_delta stops at ±0.5."""
+    if not math.isfinite(float(speed)):
+        return 1.0
+    return min(SPEED_MAX, max(SPEED_MIN, float(speed)))
+
+
 def speed_to_duration_delta(speed: float) -> float:
     """Map a speaking-rate multiplier onto Phonon's duration_delta.
 
@@ -87,7 +98,16 @@ class PhononEngine:
     id = "phonon"
     label = "Phonon 31M"
 
-    def __init__(self, model_dir: Path, catalog_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        model_dir: Path,
+        catalog_path: Path | None = None,
+        *,
+        engine_id: str = "phonon",
+        label: str = "Phonon 31M",
+    ) -> None:
+        self.id = engine_id
+        self.label = label
         self.model_dir = Path(model_dir)
         self.catalog_path = Path(catalog_path) if catalog_path else self.model_dir / "voices.en.jsonl"
         self._lock = threading.RLock()
@@ -140,9 +160,9 @@ class PhononEngine:
         try:
             self._ensure()
         except Exception as exc:  # pragma: no cover - shown in the tray
-            return f"Phonon 31M q8 · unavailable ({exc})"
+            return f"{self.label} q8 · unavailable ({exc})"
         gpu = "CPU only in this ptts build" if self._device == "cpu" else self._device
-        return f"Phonon 31M · {self._quant} · {gpu} · ptts {self._runtime}"
+        return f"{self.label} · {self._quant} · {gpu} · ptts {self._runtime}"
 
     def voices(self) -> list[VoiceInfo]:
         catalog = phonon_voice_catalog(self.catalog_path)

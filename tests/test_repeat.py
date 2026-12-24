@@ -23,6 +23,17 @@ from readout.player import MemoryPlayer  # noqa: E402
 from readout.speaker import Speaker  # noqa: E402
 
 
+def _recording_player(on_write):
+    """Replays may come from the sentence cache, so count what is played, not synthesized."""
+
+    class RecordingPlayer(MemoryPlayer):
+        def write(self, samples, sample_rate, *, chunk_index=None):
+            on_write(chunk_index)
+            super().write(samples, sample_rate, chunk_index=chunk_index)
+
+    return RecordingPlayer
+
+
 class RepeatConfigTests(unittest.TestCase):
     def test_default_is_false_and_roundtrips(self) -> None:
         cfg = Config()
@@ -58,53 +69,61 @@ class RepeatSpeakerTests(unittest.TestCase):
         self.assertFalse(speaker.active)
 
     def test_with_repeat_loops_until_stop(self) -> None:
-        spoken: list[str] = []
+        played: list[int] = []
         three_passes = threading.Event()
         idle = threading.Event()
 
+        def on_write(index) -> None:
+            played.append(index)
+            if len(played) >= 6:
+                three_passes.set()
+
         class CountingEngine:
             def synthesize(self, text, voice, speed, stop):
-                spoken.append(text)
-                if len(spoken) >= 6:
-                    three_passes.set()
                 yield AudioChunk(samples=np.zeros(240, dtype=np.float32), sample_rate=24000)
 
         def on_state(state: str) -> None:
             if state == "idle":
                 idle.set()
 
-        speaker = Speaker(player_factory=MemoryPlayer, on_state_change=on_state)
+        speaker = Speaker(player_factory=_recording_player(on_write), on_state_change=on_state)
         speaker.start("First. Second.", CountingEngine(), "Easton", 1.0, repeat=True)
         self.assertTrue(three_passes.wait(timeout=2.0))
         self.assertTrue(speaker.active)
         speaker.stop()
         self.assertTrue(idle.wait(timeout=2.0))
         self.assertFalse(speaker.active)
-        self.assertGreaterEqual(len(spoken), 6)
-        self.assertEqual(spoken[:6], ["First.", "Second.", "First.", "Second.", "First.", "Second."])
+        self.assertGreaterEqual(len(played), 6)
+        self.assertEqual(played[:6], [0, 1, 0, 1, 0, 1])
 
     def test_disabling_repeat_mid_playback_finishes_pass_and_stops(self) -> None:
-        spoken: list[str] = []
+        played: list[int] = []
         idle = threading.Event()
+
+        def on_write(index) -> None:
+            played.append(index)
+            if len(played) == 3:
+                # Turn off repeat during the second pass.
+                speaker.set_repeat(False)
+            time.sleep(0.05)
 
         class SlowEngine:
             def synthesize(self, text, voice, speed, stop):
-                spoken.append(text)
-                if len(spoken) == 3:
-                    # Turn off repeat during the second pass.
-                    speaker.set_repeat(False)
-                time.sleep(0.01)
                 yield AudioChunk(samples=np.zeros(240, dtype=np.float32), sample_rate=24000)
 
         def on_state(state: str) -> None:
             if state == "idle":
                 idle.set()
 
-        speaker = Speaker(player_factory=MemoryPlayer, on_state_change=on_state)
+        speaker = Speaker(player_factory=_recording_player(on_write), on_state_change=on_state)
         speaker.start("One. Two.", SlowEngine(), "Easton", 1.0, repeat=True)
         self.assertTrue(idle.wait(timeout=3.0))
         self.assertFalse(speaker.active)
-        self.assertEqual(spoken, ["One.", "Two.", "One.", "Two."])
+        # Audio is synthesized a little ahead, so a pass already queued still plays.
+        # It must end on a whole pass.
+        self.assertGreaterEqual(len(played), 4)
+        self.assertLessEqual(len(played), 10)
+        self.assertEqual(played, [0, 1] * (len(played) // 2))
 
     def test_empty_synthesis_does_not_spin_forever(self) -> None:
         idle = threading.Event()
@@ -124,24 +143,24 @@ class RepeatSpeakerTests(unittest.TestCase):
         self.assertFalse(speaker.active)
 
     def test_skip_next_wraps_when_repeat_enabled(self) -> None:
-        spoken: list[str] = []
         wrapped = threading.Event()
         second_started = threading.Event()
 
         class SlowEngine:
             def synthesize(self, text, voice, speed, stop):
-                spoken.append(text)
                 if text == "Second.":
                     second_started.set()
                     for _ in range(40):
                         if stop.is_set():
                             return
                         time.sleep(0.01)
-                elif text == "First." and second_started.is_set():
-                    wrapped.set()
                 yield AudioChunk(samples=np.zeros(240, dtype=np.float32), sample_rate=24000)
 
-        speaker = Speaker(player_factory=MemoryPlayer)
+        def on_write(index) -> None:
+            if index == 0 and second_started.is_set():
+                wrapped.set()
+
+        speaker = Speaker(player_factory=_recording_player(on_write))
         speaker.start("First. Second.", SlowEngine(), "Easton", 1.0, repeat=True)
         self.assertTrue(second_started.wait(timeout=2.0))
         # Give consumer a brief moment to record chunk index 1.

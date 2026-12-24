@@ -177,6 +177,11 @@ USER32_PROTOTYPES: list[tuple[str, list, object]] = [
     ("OpenClipboard", [HWND], BOOL),
     ("CloseClipboard", [], BOOL),
     ("GetClipboardData", [UINT], HANDLE),
+    ("SetClipboardData", [UINT, HANDLE], HANDLE),
+    ("EmptyClipboard", [], BOOL),
+    ("CountClipboardFormats", [], INT),
+    ("IsClipboardFormatAvailable", [UINT], BOOL),
+    ("RegisterClipboardFormatW", [LPCWSTR], UINT),
     ("GetClipboardSequenceNumber", [], DWORD),
     ("AddClipboardFormatListener", [HWND], BOOL),
     ("RemoveClipboardFormatListener", [HWND], BOOL),
@@ -205,6 +210,9 @@ USER32_PROTOTYPES: list[tuple[str, list, object]] = [
 ]
 
 KERNEL32_PROTOTYPES: list[tuple[str, list, object]] = [
+    ("GlobalAlloc", [UINT, ctypes.c_size_t], HGLOBAL),
+    ("GlobalFree", [HGLOBAL], HGLOBAL),
+    ("GlobalSize", [HGLOBAL], ctypes.c_size_t),
     ("GlobalLock", [HGLOBAL], ctypes.c_void_p),
     ("GlobalUnlock", [HGLOBAL], BOOL),
     ("GetModuleHandleW", [LPCWSTR], HMODULE),

@@ -10,6 +10,8 @@ ReadOut's own source is under the Apache License 2.0 (see `LICENSE`). The portab
 | Phonon English voice embeddings (37 files) | https://huggingface.co/gradium/phonon-voices at revision `da6c9ec0d47be8df5c87c730a3aa97187f3229c3` | Apache-2.0 |
 | Kokoro-82M v1.0 weights, ONNX export `kokoro-v1.0.onnx` | Official weights: https://huggingface.co/hexgrad/Kokoro-82M (v1.0, 2025-01-27). ONNX graph: https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.0.onnx | Apache-2.0 |
 | Kokoro English voice styles in `voices-en.npz` | Extracted, unmodified, from `voices-v1.0.bin` in that same release. The full archive also contains non-English voices; those are not in this zip. Some non-English Kokoro voices are CC-BY (see hexgrad `VOICES.md`). The 28 English voices shipped here are part of the Apache-2.0 v1.0 release. | Apache-2.0 |
+| Kitten TTS 2 Mini int8 ONNX weights (`kitten_tts_2_mini.onnx`), English voices (`voices_en.npz`), `vocab.json`, and `config.json` | https://huggingface.co/KittenML/kitten-tts-2-mini at revision `8e89ae2a718ee4bb893c67d67657e520e6112faf` | Apache-2.0 |
+| Optional Phonon 13.3M and Phonon 40M English weights (`model.q8.gguf`, tokenizer, default voice) | https://huggingface.co/gradium/phonon-13.3m-en and https://huggingface.co/gradium/phonon-40m-en (gated; never downloaded automatically) | CC BY-NC 4.0 (non-commercial use only) |
 
 ## Runtimes and libraries
 
@@ -17,6 +19,7 @@ ReadOut's own source is under the Apache License 2.0 (see `LICENSE`). The portab
 | --- | --- |
 | `ptts` 0.8.1 (Phonon inference, Rust extension) | MIT OR Apache-2.0, as stated on the Phonon model card. Repository: https://github.com/gradium-ai/xn-ptts |
 | `kokoro-onnx` 0.6.1 | MIT. Repository: https://github.com/thewh1teagle/kokoro-onnx |
+| `kitten-text-processing` 0.1.0 | Apache-2.0 (dependency-free text normalizer for Kitten TTS 2 Mini). Repository: https://github.com/KittenML/kitten-text-processing |
 | `onnxruntime-directml` 1.24.4 | MIT |
 | `onnx` 1.23.2 and `ml_dtypes` 0.7.0 | Apache-2.0. Used only to rewrite the three DirectML-incompatible Kokoro ConvTranspose nodes into an equivalent graph. |
 | `numpy`, `pillow`, `pystray`, `attrs`, `joblib`, `typing-extensions` | Their own licenses, shipped inside each wheel's dist-info |

@@ -37,6 +37,19 @@ def choose_dml_device_id() -> int:
         return 0
 
 
+def dml_device_name(device_id: int) -> str:
+    """Adapter name for ``device_id``, or an empty string when DXGI is unavailable."""
+    if sys.platform != "win32":
+        return ""
+    try:
+        for item in _dxgi_adapters():
+            if item["index"] == device_id:
+                return str(item["name"])
+    except Exception:
+        return ""
+    return ""
+
+
 def _dxgi_adapters() -> list[dict]:
     dxgi = ctypes.WinDLL("dxgi.dll")
     factory = _create_factory(dxgi)

@@ -16,8 +16,16 @@ def _id3_frame(frame_id: str, text: str) -> bytes:
     return frame_id.encode("ascii") + len(payload).to_bytes(4, "big") + b"\x00\x00" + payload
 
 
-def id3v2_tag(title: str, album: str, track: int, total: int) -> bytes:
+def id3v2_tag(
+    title: str,
+    album: str,
+    track: int,
+    total: int,
+    chapters: list[tuple[str, int, int]] | None = None,
+) -> bytes:
     frames = _id3_frame("TIT2", title) + _id3_frame("TALB", album) + _id3_frame("TRCK", f"{track}/{total}")
+    if chapters:
+        frames += _chapter_frames(chapters)
     size = len(frames)
     synchsafe = bytes(
         (
@@ -28,6 +36,47 @@ def id3v2_tag(title: str, album: str, track: int, total: int) -> bytes:
         )
     )
     return b"ID3" + bytes((3, 0, 0)) + synchsafe + frames
+
+
+def id3_size(path: Path) -> int:
+    """Bytes taken by the ID3v2 tag at the start of ``path``."""
+    with path.open("rb") as handle:
+        head = handle.read(10)
+    if len(head) < 10 or head[:3] != b"ID3":
+        return 0
+    size = 0
+    for byte in head[6:10]:
+        size = (size << 7) | (byte & 0x7F)
+    return 10 + size
+
+
+def _audio_blocks(path: Path) -> Iterable[bytes]:
+    with path.open("rb") as handle:
+        handle.seek(id3_size(path))
+        while block := handle.read(1024 * 1024):
+            yield block
+
+
+def retag_mp3(source: Path, dest: Path, *, title: str, album: str, track: int, total: int) -> None:
+    """Copy the audio of ``source`` to ``dest`` under a new tag."""
+    _atomic_write_mp3(dest, id3v2_tag(title, album, track, total), _audio_blocks(source))
+
+
+def _chapter_frames(chapters: list[tuple[str, int, int]]) -> bytes:
+    """ID3v2 CHAP and CTOC frames for ``(title, start_ms, end_ms)`` entries."""
+
+    def frame(frame_id: bytes, payload: bytes) -> bytes:
+        return frame_id + len(payload).to_bytes(4, "big") + b"\x00\x00" + payload
+
+    ids = [f"chp{index}".encode("ascii") + b"\x00" for index in range(len(chapters))]
+    out = b""
+    # The entry count is one byte. Past that, players still find the CHAP frames.
+    if len(ids) <= 255:
+        out += frame(b"CTOC", b"toc\x00\x03" + bytes([len(ids)]) + b"".join(ids))
+    for ident, (title, start, end) in zip(ids, chapters):
+        times = start.to_bytes(4, "big") + end.to_bytes(4, "big") + b"\xff" * 8
+        out += frame(b"CHAP", ident + times + _id3_frame("TIT2", title))
+    return out
 
 
 def _pcm16(samples: np.ndarray, sample_rate: int, target_rate: int = 24000) -> bytes:
@@ -89,6 +138,38 @@ def write_mp3(
     encoder = _make_encoder(bitrate)
     header = id3v2_tag(title, album, track, total)
     _atomic_write_mp3(path, header, (encoder.encode(pcm), encoder.flush()))
+
+
+def join_mp3(
+    path: Path,
+    parts: list[tuple[str, Path]],
+    *,
+    title: str,
+    album: str,
+    gap_seconds: float = 0.6,
+    bitrate: int = 64,
+) -> None:
+    """Join ``(chapter title, mp3)`` parts written by this module into one MP3 with chapter marks.
+
+    The parts are constant bit rate, so bytes give the exact time of each chapter,
+    and each was encoded on its own, so no frame depends on the part before it.
+    """
+    encoder = _make_encoder(bitrate)
+    gap = encoder.encode(_pcm16(np.zeros(int(24000 * gap_seconds), dtype=np.float32), 24000)) + encoder.flush()
+    marks: list[tuple[str, int, int]] = []
+    offset = 0
+    for index, (chapter_title, part) in enumerate(parts):
+        start = offset
+        offset += part.stat().st_size - id3_size(part) + (len(gap) if index + 1 < len(parts) else 0)
+        marks.append((chapter_title, start * 8 // bitrate, offset * 8 // bitrate))
+
+    def blocks() -> Iterable[bytes]:
+        for index, (_title, part) in enumerate(parts):
+            if index:
+                yield gap
+            yield from _audio_blocks(part)
+
+    _atomic_write_mp3(path, id3v2_tag(title, album, 1, 1, marks), blocks())
 
 
 def write_mp3_stream(

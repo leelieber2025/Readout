@@ -136,7 +136,7 @@ class Loader:
 mod.LibraryLoader = Loader
 sys.modules["ctypes"] = mod
 os.environ["PYSTRAY_BACKEND"] = "win32"
-for name in ("six", "cloudpickle", "joblib", "phonemizer", "pystray"):
+for name in ("six", "cloudpickle", "joblib", "phonemizer", "kitten_text_processing", "pystray"):
     __import__(name)
 if "pystray._win32" not in sys.modules:
     raise SystemExit("pystray did not load its Win32 backend")
@@ -165,6 +165,7 @@ def check_site(site: Path) -> None:
         "six.py",
         "cloudpickle/__init__.py",
         "kokoro_onnx/__init__.py",
+        "kitten_text_processing/__init__.py",
         "dlinfo/__init__.py",
         "onnxruntime/capi/onnxruntime.dll",
         "onnxruntime/capi/DirectML.dll",

@@ -2,21 +2,24 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
 import tempfile
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
 from readout.chapters import Chapter
 from readout.chunker import split_for_speech
+from readout.config import ENGINES, SPEED_MAX, SPEED_MIN
 from readout.documents import NoExtractableText, chapters_from_path
 from readout.logutil import get_logger
-from readout.mp3encode import write_mp3, write_mp3_stream
+from readout.mp3encode import join_mp3, retag_mp3, write_mp3, write_mp3_stream
 
 _UNSAFE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _MANIFEST_NAME = ".readout-manifest.json"
@@ -32,6 +35,67 @@ _WINDOWS_RESERVED = {
 
 class _ConversionCancelled(Exception):
     """Internal signal to abort streaming a chapter MP3 cleanly on cancel."""
+
+
+class ConversionIncomplete(RuntimeError):
+    """Some chapters failed. The finished ones are saved and listed in ``written``."""
+
+    def __init__(self, written: list[Path], failures: list[tuple[str, Exception]], total: int) -> None:
+        self.written = written
+        self.failures = failures
+        title, reason = failures[0]
+        self.folder = written[0].parent if written else None
+        super().__init__(
+            f"{len(written)} of {total} chapters saved; \"{title}\" failed: {reason}. "
+            "Convert the document again to finish the rest"
+        )
+
+
+# Raise this when the audio made from the same text and settings changes.
+_AUDIO_VERSION = 1
+# Give up on a document after this many chapters fail in a row.
+_MAX_CONSECUTIVE_FAILURES = 3
+
+
+def _chapter_key(chapter: Chapter, engine, voice: str, speed: float, max_chars: int) -> str:
+    """Identify a chapter's audio by its text and every setting that changes the sound."""
+    name = str(getattr(engine, "id", "") or type(engine).__name__)
+    payload = json.dumps([_AUDIO_VERSION, name, voice, float(speed), int(max_chars), chapter.text])
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _incomplete_chapters(folder: Path, source: Path) -> dict[str, str]:
+    """``{file name: chapter key}`` when ``folder`` holds an unfinished conversion of ``source``."""
+    manifest = _read_manifest(folder)
+    if manifest is None or manifest.get("complete") is not False:
+        return {}
+    if str(manifest.get("source") or "").casefold() != _source_key(source):
+        return {}
+    chapters = manifest.get("chapters")
+    if not isinstance(chapters, dict):
+        return {}
+    return {
+        name: key
+        for name, key in chapters.items()
+        if isinstance(key, str) and Path(name).name == name and (folder / name).is_file()
+    }
+
+
+def _partial_dirs(folder: Path) -> list[Path]:
+    prefix = f"{folder.name} (partial"
+    try:
+        return sorted(item for item in folder.parent.iterdir() if item.name.startswith(prefix) and item.is_dir())
+    except OSError:
+        return []
+
+
+def _finished_chapters(folder: Path, source: Path) -> dict[str, Path]:
+    """Chapter audio left by earlier runs that were cancelled or failed, by chapter key."""
+    found: dict[str, Path] = {}
+    for candidate in [folder, *_partial_dirs(folder)]:
+        for name, key in _incomplete_chapters(candidate, source).items():
+            found.setdefault(key, candidate / name)
+    return found
 
 
 def safe_title(title: str) -> str:
@@ -70,8 +134,20 @@ def _read_manifest(folder: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def _write_manifest(folder: Path, source: Path, files: list[str]) -> None:
-    payload = json.dumps({"source": _source_key(source), "files": list(files)}, indent=2) + "\n"
+def _write_manifest(
+    folder: Path,
+    source: Path,
+    files: list[str],
+    chapters: dict[str, str] | None = None,
+    complete: bool = True,
+) -> None:
+    data = {
+        "source": _source_key(source),
+        "files": list(files),
+        "complete": complete,
+        "chapters": dict(chapters or {}),
+    }
+    payload = json.dumps(data, indent=2) + "\n"
     fd, raw_tmp = tempfile.mkstemp(dir=folder, prefix=".manifest.", suffix=".tmp")
     tmp = Path(raw_tmp)
     try:
@@ -137,6 +213,52 @@ def default_output_parent(saved: str | None, sources: list[Path]) -> Path:
     return Path.cwd()
 
 
+@dataclass
+class ConvertOptions:
+    """``convert`` flags. ``None`` means use config.json."""
+
+    engine: str | None = None
+    voice: str | None = None
+    speed: float | None = None
+    merge: bool | None = None
+
+
+def split_convert_options(argv: list[str]) -> tuple[list[str], ConvertOptions]:
+    """Take ``--engine``, ``--voice``, ``--speed``, and ``--merge`` out of a ``convert`` command."""
+    options = ConvertOptions()
+    if not argv or argv[0] != "convert":
+        return list(argv), options
+    rest = [argv[0]]
+    items = iter(argv[1:])
+    for item in items:
+        name, equals, value = item.partition("=")
+        if item == "--merge" or item == "--no-merge":
+            options.merge = item == "--merge"
+        elif name in {"--engine", "--voice", "--speed"}:
+            value = (value if equals else next(items, "")).strip()
+            if not value or value.startswith("--"):
+                raise ValueError(f"convert {name} needs a value")
+            if name == "--engine":
+                if value not in ENGINES:
+                    raise ValueError(f"convert --engine must be one of: {', '.join(ENGINES)}")
+                options.engine = value
+            elif name == "--voice":
+                options.voice = value
+            else:
+                try:
+                    options.speed = float(value)
+                except ValueError:
+                    raise ValueError(f"convert --speed is not a number: {value}") from None
+                if not SPEED_MIN <= options.speed <= SPEED_MAX:
+                    raise ValueError(f"convert --speed must be from {SPEED_MIN} to {SPEED_MAX}")
+        elif item == "--out":
+            rest.append(item)
+            rest.extend(value for value in [next(items, None)] if value is not None)
+        else:
+            rest.append(item)
+    return rest, options
+
+
 def parse_convert_invocation(argv: list[str]) -> tuple[list[str], str | None, bool] | None:
     """Return ``(files, out_dir, interactive)`` for convert or drag-and-drop.
 
@@ -200,7 +322,13 @@ def _partial_output_dir(folder: Path) -> Path:
         counter += 1
 
 
-def _commit_to_fresh_folder(folder: Path, source: Path, staged_files: list[Path]) -> list[Path]:
+def _commit_to_fresh_folder(
+    folder: Path,
+    source: Path,
+    staged_files: list[Path],
+    chapters: dict[str, str] | None = None,
+    complete: bool = True,
+) -> list[Path]:
     folder.mkdir(parents=True, exist_ok=True)
     final_mp3s: list[Path] = []
     for staged in staged_files:
@@ -208,7 +336,7 @@ def _commit_to_fresh_folder(folder: Path, source: Path, staged_files: list[Path]
         os.replace(staged, dest)
         if dest.suffix.lower() == ".mp3":
             final_mp3s.append(dest)
-    _write_manifest(folder, source, [item.name for item in staged_files])
+    _write_manifest(folder, source, [item.name for item in staged_files], chapters, complete)
     return final_mp3s
 
 
@@ -219,6 +347,7 @@ def _commit_staged_outputs(
     staged_files: list[Path],
     *,
     partial: bool = False,
+    chapters: dict[str, str] | None = None,
 ) -> list[Path]:
     logger = get_logger()
     folder.mkdir(parents=True, exist_ok=True)
@@ -266,7 +395,7 @@ def _commit_staged_outputs(
         )
         _rollback()
         fallback = _fallback_output_dir(folder)
-        return _commit_to_fresh_folder(fallback, source, staged_files)
+        return _commit_to_fresh_folder(fallback, source, staged_files, chapters, not partial)
 
     if not partial:
         for stale_name in old_files - new_names:
@@ -277,7 +406,7 @@ def _commit_staged_outputs(
                 except OSError as exc:
                     logger.warning("could not remove stale file %s: %s", stale_path, exc)
     manifest_files = sorted(old_files | new_names) if partial else [item.name for item in staged_files]
-    _write_manifest(folder, source, manifest_files)
+    _write_manifest(folder, source, manifest_files, chapters, not partial)
     return final_mp3s
 
 
@@ -295,7 +424,12 @@ def convert_document(
     merge: bool = False,
     max_chars: int | None = None,
 ) -> list[Path]:
-    """Synthesize ``path`` into MP3 file(s) under ``output_parent`` (or ``output_dir``)."""
+    """Synthesize ``path`` into MP3 file(s) under ``output_parent`` (or ``output_dir``).
+
+    Chapters that an earlier cancelled or failed run finished are reused when their
+    text, engine, voice, and speed are the same. A chapter that fails does not lose
+    the others: they are saved, then ``ConversionIncomplete`` is raised.
+    """
     logger = get_logger()
     if cancel is not None and cancel.is_set():
         logger.info("conversion cancelled before start: %s", path.name)
@@ -314,74 +448,104 @@ def convert_document(
     folder.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(dir=folder.parent, prefix=f".{folder.name}.tmp."))
     total = len(chapters)
+    keys = [_chapter_key(chapter, engine, voice, speed, max_chars) for chapter in chapters]
+    finished = _finished_chapters(folder, path)
     try:
-        if merge:
-            staged_dest = stage / f"{safe_title(path.stem)}.mp3"
-            try:
-                wrote = write_mp3_stream(
-                    staged_dest,
-                    _iter_merged_chunks(
-                        path, chapters, engine, voice, speed, cancel, progress, max_chars
-                    ),
-                    title=path.stem,
-                    album=path.stem,
-                    track=1,
-                    total=1,
-                )
-            except _ConversionCancelled:
-                logger.info("conversion cancelled mid-book: %s", path.name)
-                return []
-            if not wrote or (cancel is not None and cancel.is_set()):
-                return []
-            committed = _commit_staged_outputs(stage, folder, path, [staged_dest])
-            logger.info("wrote merged %s", committed[0])
-            return committed
-
-        staged_mp3s: list[Path] = []
+        staged: list[tuple[str, Path]] = []
+        staged_keys: dict[str, str] = {}
+        failures: list[tuple[str, Exception]] = []
+        reused = 0
+        in_a_row = 0
         cancelled = False
-        for index, chapter in enumerate(chapters, start=1):
+        gave_up = False
+        for index, (chapter, key) in enumerate(zip(chapters, keys), start=1):
+            destination = chapter_path(stage, index, chapter.title, total=total)
+            tag = {"title": chapter.title, "album": path.stem, "track": index, "total": total}
+            earlier = finished.get(key)
+            if earlier is not None:
+                try:
+                    retag_mp3(earlier, destination, **tag)
+                    staged.append((chapter.title, destination))
+                    staged_keys[destination.name] = key
+                    reused += 1
+                    continue
+                except OSError as exc:
+                    logger.warning("could not reuse %s: %s", earlier, exc)
             if cancel is not None and cancel.is_set():
-                logger.info("conversion cancelled: %s", path.name)
                 cancelled = True
-                break
+            if cancelled or gave_up:
+                # Keep looking for chapters that an earlier run already finished.
+                continue
             if progress:
                 progress(path.name, index, total, chapter.title)
-            destination = chapter_path(stage, index, chapter.title, total=total)
             try:
                 wrote = write_mp3_stream(
                     destination,
                     _iter_chapter_chunks(engine, chapter, voice, speed, cancel, max_chars=max_chars),
-                    title=chapter.title,
-                    album=path.stem,
-                    track=index,
-                    total=total,
+                    **tag,
                 )
             except _ConversionCancelled:
                 logger.info("conversion cancelled mid-chapter: %s", path.name)
                 cancelled = True
-                break
-            if not wrote:
                 continue
-            staged_mp3s.append(destination)
-        if not staged_mp3s:
+            except Exception as exc:
+                logger.exception("chapter %s of %s failed: %s", index, path.name, chapter.title)
+                failures.append((chapter.title, exc))
+                in_a_row += 1
+                # A full disk or a missing model file will not fix itself on the next chapter.
+                gave_up = isinstance(exc, OSError) or in_a_row >= _MAX_CONSECUTIVE_FAILURES
+                continue
+            in_a_row = 0
+            if wrote:
+                staged.append((chapter.title, destination))
+                staged_keys[destination.name] = key
+        if reused:
+            logger.info("%s: reused %s finished chapter(s) from an earlier run", path.name, reused)
+        if not staged:
+            if failures:
+                raise failures[0][1]
             return []
-        staged_all = list(staged_mp3s)
-        if len(staged_mp3s) > 1:
-            staged_all.append(_write_playlist(stage, staged_mp3s))
-        target_folder = folder
-        if cancelled and folder.exists() and any(folder.glob("*.mp3")):
-            # Preserve an existing complete conversion untouched by saving partial
-            # cancelled outputs into a separate folder.
-            target_folder = _partial_output_dir(folder)
-            logger.info("saving partial cancelled output to %s", target_folder)
-            committed = _commit_to_fresh_folder(target_folder, path, staged_all)
+        partial = cancelled or bool(failures)
+        if merge and not partial:
+            merged = stage / f"{safe_title(path.stem)}.mp3"
+            if merged.exists():
+                merged = stage / f"{safe_title(path.stem)} (merged).mp3"
+            join_mp3(merged, staged, title=path.stem, album=path.stem)
+            staged_all = [merged]
+            staged_keys = {}
         else:
-            committed = _commit_staged_outputs(stage, target_folder, path, staged_all, partial=cancelled)
+            # An unfinished merge is saved as chapters, so the next run can go on from them.
+            staged_all = [item for _title, item in staged]
+            if len(staged_all) > 1:
+                staged_all.append(_write_playlist(stage, staged_all))
+        if partial:
+            target_folder = _partial_target(folder, path, set(keys))
+            if target_folder != folder:
+                logger.info("saving partial output to %s", target_folder)
+        else:
+            target_folder = folder
+        committed = _commit_staged_outputs(
+            stage, target_folder, path, staged_all, partial=partial, chapters=staged_keys
+        )
         for item in committed:
             logger.info("wrote %s", item)
+        if failures and not cancelled:
+            raise ConversionIncomplete(committed, failures, total)
         return committed
     finally:
         shutil.rmtree(stage, ignore_errors=True)
+
+
+def _partial_target(folder: Path, source: Path, keys: set[str]) -> Path:
+    """Where unfinished output goes. An existing complete conversion is never touched."""
+    if not (folder.exists() and any(folder.glob("*.mp3"))):
+        return folder
+    # Add to an earlier unfinished run of the same text and settings.
+    for candidate in [folder, *_partial_dirs(folder)]:
+        earlier = _incomplete_chapters(candidate, source)
+        if earlier and set(earlier.values()) <= keys:
+            return candidate
+    return _partial_output_dir(folder)
 
 
 def _write_playlist(folder: Path, files: list[Path]) -> Path:
@@ -391,19 +555,6 @@ def _write_playlist(folder: Path, files: list[Path]) -> Path:
         lines.append(item.name)
     playlist.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return playlist
-
-
-def _iter_merged_chunks(path: Path, chapters: list[Chapter], engine, voice: str, speed: float, cancel, progress, max_chars: int):
-    total = len(chapters)
-    silence = np.zeros(int(24000 * 0.6), dtype=np.float32)
-    for index, chapter in enumerate(chapters, start=1):
-        if cancel is not None and cancel.is_set():
-            raise _ConversionCancelled()
-        if progress:
-            progress(path.name, index, total, chapter.title)
-        if index > 1:
-            yield silence, 24000
-        yield from _iter_chapter_chunks(engine, chapter, voice, speed, cancel, max_chars=max_chars)
 
 
 def _iter_chapter_chunks(engine, chapter: Chapter, voice: str, speed: float, cancel, *, max_chars: int = 320):

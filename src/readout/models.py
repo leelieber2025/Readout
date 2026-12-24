@@ -1,4 +1,4 @@
-"""Download, verify, and import Phonon and Kokoro weights into models/."""
+"""Download, verify, and import Phonon, Kokoro, and Kitten weights into models/."""
 
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ from readout.fetch import DownloadError, download_verified, sha256_file
 from readout.logutil import get_logger
 from readout.model_pins import (
     FILES,
+    OPTIONAL_ENGINES,
+    PUBLIC_ENGINES,
     VOICE_CATALOG_COUNT,
     VOICE_CATALOG_RELPATH,
     VOICE_CATALOG_SHA256,
@@ -24,9 +26,18 @@ from readout.model_pins import (
     VOICES_JSONL_SHA256,
     VOICES_JSONL_SIZE,
     PinnedFile,
+    engine_notice,
 )
 
 ENGLISH_KOKORO_PREFIXES = ("af_", "am_", "bf_", "bm_")
+_ENGINE_ORDER = {
+    "phonon": 0,
+    "kitten": 1,
+    "phonon13": 2,
+    "phonon40": 3,
+    "kokoro": 4,
+}
+_PHONON_ENGINES = ("phonon", "phonon13", "phonon40")
 _HASH_CACHE_LOCK = threading.Lock()
 
 
@@ -81,6 +92,8 @@ def _verified_file(
     if st.st_size != expected_size:
         return False
     expected = expected_sha256.lower()
+    if not expected:
+        return True
     if use_cache:
         with _HASH_CACHE_LOCK:
             entry = _load_hash_cache(home).get(relpath)
@@ -115,9 +128,9 @@ def models_dir(home: Path) -> Path:
 
 
 def download_order(files: tuple[PinnedFile, ...] | list[PinnedFile] | None = None) -> list[PinnedFile]:
-    """Phonon files first, then Kokoro. Order within an engine stays as pinned."""
+    """Phonon files first, then Kokoro, Kitten, and optional Phonon variants."""
     items = list(FILES if files is None else files)
-    return sorted(items, key=lambda item: 0 if item.engine == "phonon" else 1)
+    return sorted(items, key=lambda item: _ENGINE_ORDER.get(item.engine, 99))
 
 
 def _pins(engine: str | None = None) -> list[PinnedFile]:
@@ -125,6 +138,16 @@ def _pins(engine: str | None = None) -> list[PinnedFile]:
     if engine is None:
         return ordered
     return [item for item in ordered if item.engine == engine]
+
+
+def _phonon_voice_pins() -> list[PinnedFile]:
+    """Shared public Phonon voice files under ``phonon/voices*``."""
+    return [
+        item
+        for item in download_order()
+        if item.engine == "phonon"
+        and (item.relpath == VOICES_JSONL_RELPATH or item.relpath.startswith("phonon/voices/"))
+    ]
 
 
 def file_ok(home: Path, item: PinnedFile, *, use_cache: bool = True) -> bool:
@@ -154,31 +177,41 @@ def engine_ready(home: Path, engine: str) -> bool:
         return catalog_ok(home) and (root / "phonon" / "model.q8.gguf").is_file() and all(
             file_ok(home, item) for item in _pins("phonon")
         )
+    if engine in {"phonon13", "phonon40"}:
+        return (root / engine / "model.q8.gguf").is_file() and all(
+            file_ok(home, item) for item in _pins(engine)
+        )
     if engine == "kokoro":
         return (root / "kokoro" / "kokoro-v1.0.onnx").is_file() and (
             root / "kokoro" / "voices-en.npz"
         ).is_file() and all(file_ok(home, item) for item in _pins("kokoro"))
+    if engine == "kitten":
+        return (
+            (root / "kitten" / "kitten_tts_2_mini.onnx").is_file()
+            and (root / "kitten" / "voices_en.npz").is_file()
+            and (root / "kitten" / "vocab.json").is_file()
+            and all(file_ok(home, item) for item in _pins("kitten"))
+        )
     return False
 
 
 def status_lines(home: Path) -> list[str]:
-    root = models_dir(home)
     lines = []
-    for engine, label in (("phonon", "Phonon 31M"), ("kokoro", "Kokoro 82M fp32")):
+    entries = (
+        ("phonon", "Phonon 31M"),
+        ("kokoro", "Kokoro 82M fp32"),
+        ("kitten", "Kitten TTS 2 Mini"),
+        ("phonon13", "Phonon 13.3M (CC BY-NC)"),
+        ("phonon40", "Phonon 40M (CC BY-NC)"),
+    )
+    for engine, label in entries:
         pins = _pins(engine)
         ready = sum(1 for item in pins if file_ok(home, item))
-        if engine == "phonon":
-            ok = ready == len(pins) and catalog_ok(home) and (root / "phonon" / "model.q8.gguf").is_file()
-        else:
-            ok = (
-                ready == len(pins)
-                and (root / "kokoro" / "kokoro-v1.0.onnx").is_file()
-                and (root / "kokoro" / "voices-en.npz").is_file()
-            )
+        ok = engine_ready(home, engine)
         if ok:
             state = "ready"
         elif ready == 0:
-            state = "not downloaded"
+            state = "not downloaded (optional)" if engine in OPTIONAL_ENGINES else "not downloaded"
         else:
             state = f"{ready}/{len(pins)} files"
         lines.append(f"{label}: {state}")
@@ -308,7 +341,9 @@ def ensure_models(
     or downloaded (on-demand download).
     """
     logger = get_logger()
-    target_engines = set(engines) if engines is not None else {"phonon", "kokoro"}
+    # Default download covers public engines only; non-commercial / gated engines
+    # (phonon13, phonon40) are only downloaded when explicitly requested.
+    target_engines = set(engines) if engines is not None else set(PUBLIC_ENGINES)
     use_cache = not force
     logger.info(
         "checking models in %s (repair=%s engines=%s)",
@@ -316,12 +351,17 @@ def ensure_models(
         force,
         sorted(target_engines),
     )
+    items: list[PinnedFile] = [
+        item for item in download_order() if item.engine in target_engines
+    ]
+    # Optional Phonon variants share the public English voice catalog under models/phonon/.
+    need_phonon_voices = bool(target_engines & set(_PHONON_ENGINES))
+    if need_phonon_voices and "phonon" not in target_engines:
+        items.extend(_phonon_voice_pins())
     downloaded = False
     failures: list[tuple[str, BaseException]] = []
     cancelled = False
-    for item in download_order():
-        if item.engine not in target_engines:
-            continue
+    for item in items:
         if cancel is not None and cancel.is_set():
             cancelled = True
             break
@@ -331,7 +371,17 @@ def ensure_models(
         logger.info("downloading %s", item.relpath)
         downloaded = True
         try:
-            download_verified(item.url, dest, item.sha256, progress, cancel)
+            if item.sha256:
+                download_verified(item.url, dest, item.sha256, progress, cancel)
+            else:
+                download_verified(
+                    item.url,
+                    dest,
+                    item.sha256,
+                    progress,
+                    cancel,
+                    expected_size=item.size,
+                )
             # Prime hash cache after verified download.
             file_ok(home, item, use_cache=False)
         except Exception as exc:
@@ -339,10 +389,14 @@ def ensure_models(
                 cancelled = True
                 break
             logger.exception("model download failed: %s", item.relpath)
-            failures.append((item.relpath, exc))
+            notice = engine_notice(item.engine)
+            if notice is not None and "access denied" in str(exc).lower():
+                failures.append((item.relpath, DownloadError(f"{exc} ({notice.repo_url})")))
+            else:
+                failures.append((item.relpath, exc))
     if cancelled:
         raise DownloadError("model download cancelled")
-    if "phonon" in target_engines:
+    if need_phonon_voices:
         catalog_error = refresh_english_voice_catalog(home)
         if catalog_error:
             failures.append((VOICE_CATALOG_RELPATH, DownloadError(catalog_error)))
@@ -374,8 +428,24 @@ def import_model_folder(source: Path, home: Path) -> list[str]:
         for path in source.rglob("*"):
             if path.is_file():
                 found.setdefault(path.name, []).append(path)
+    ordered_pins = download_order()
+    pins_by_name: dict[str, list[PinnedFile]] = {}
+    for item in ordered_pins:
+        pins_by_name.setdefault(Path(item.relpath).name, []).append(item)
+
     copied: list[str] = []
-    for item in download_order():
+    matched_dirs: dict[str, set[Path]] = {}
+    digest_cache: dict[Path, str] = {}
+
+    def _digest(path: Path) -> str:
+        if path not in digest_cache:
+            digest_cache[path] = sha256_file(path)
+        return digest_cache[path]
+
+    # First pass: files with a pinned SHA-256 (identifies which engine folder each file belongs to).
+    for item in ordered_pins:
+        if not item.sha256:
+            continue
         name = Path(item.relpath).name
         candidates = found.get(name, [])
         if not candidates:
@@ -385,17 +455,16 @@ def import_model_folder(source: Path, home: Path) -> list[str]:
         matched: Path | None = None
         last_digest = ""
         for candidate in ordered:
-            digest = sha256_file(candidate)
+            digest = _digest(candidate)
             last_digest = digest
             if digest == item.sha256:
                 matched = candidate
                 break
         if matched is None:
-            if len(candidates) == 1 and source.is_file():
-                raise DownloadError(
-                    f"{candidates[0].name} hash {last_digest} does not match the pinned {item.relpath}"
-                )
-            if name != "config.json":
+            # If the filename is shared across multiple engines (e.g. model.q8.gguf,
+            # config.json, tokenizer.json), only error if no engine pin matches it.
+            shared = len(pins_by_name.get(name, ())) > 1
+            if not shared and (len(candidates) == 1 and source.is_file() or name != "config.json"):
                 raise DownloadError(
                     f"{candidates[0].name} hash {last_digest} does not match the pinned {item.relpath}"
                 )
@@ -403,8 +472,38 @@ def import_model_folder(source: Path, home: Path) -> list[str]:
         dest = models_dir(home) / item.relpath
         _atomic_copy(matched, dest)
         copied.append(item.relpath)
+        matched_dirs.setdefault(item.engine, set()).add(matched.parent)
+
+    # Second pass: optional non-LFS files pinned by exact byte size (e.g. phonon13/40 config.json).
+    for item in ordered_pins:
+        if item.sha256:
+            continue
+        name = Path(item.relpath).name
+        candidates = found.get(name, [])
+        if not candidates:
+            continue
+        preferred = source / item.relpath
+        engine_dirs = matched_dirs.get(item.engine, set())
+        ordered = []
+        if preferred.is_file():
+            ordered.append(preferred)
+        ordered.extend(c for c in candidates if c not in ordered and c.parent in engine_dirs)
+        ordered.extend(c for c in candidates if c not in ordered)
+        for candidate in ordered:
+            if candidate.stat().st_size == item.size:
+                # Avoid copying another engine's config.json/tokenizer.json unless its directory
+                # matches or the file is explicitly placed under <engine>/.
+                if engine_dirs and candidate.parent not in engine_dirs and candidate != preferred:
+                    continue
+                if not engine_dirs and candidate != preferred:
+                    continue
+                dest = models_dir(home) / item.relpath
+                _atomic_copy(candidate, dest)
+                copied.append(item.relpath)
+                break
+
     for catalog in found.get("voices.en.jsonl", []):
-        digest = sha256_file(catalog)
+        digest = _digest(catalog)
         if catalog.stat().st_size == VOICE_CATALOG_SIZE and digest == VOICE_CATALOG_SHA256:
             _atomic_copy(catalog, catalog_path(home))
             copied.append(VOICE_CATALOG_RELPATH)
@@ -413,6 +512,13 @@ def import_model_folder(source: Path, home: Path) -> list[str]:
         if found.get("voices.en.jsonl") and not copied:
             raise DownloadError("voices.en.jsonl hash does not match the English catalog")
     if not copied:
+        # Surface a clear hash mismatch error when the user passed a known shared filename
+        # whose hash didn't match any engine (e.g. corrupt model.q8.gguf).
+        for name, candidates in found.items():
+            if name in pins_by_name and name != "config.json":
+                raise DownloadError(
+                    f"{candidates[0].name} hash {_digest(candidates[0])} does not match any pinned {name}"
+                )
         raise DownloadError(f"no known model files in {source}")
     catalog_err = refresh_english_voice_catalog(home)
     if catalog_err and not catalog_ok(home):
