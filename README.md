@@ -65,6 +65,17 @@ If a conversion is cancelled or a chapter fails, the finished chapters are saved
 
 ---
 
+## Speed
+
+The **Speed** setting in the tray menu and in `config.json` is shared across engines, but the underlying pace control differs by engine.
+
+- **Kokoro** and **Kitten TTS 2 Mini** support native speaking-rate multipliers (`0.5` is roughly half speed, `2.0` is roughly double speed).
+- **Phonon** (31M, 13.3M, and 40M) does not have a true rate multiplier. It uses the model's native `duration_delta` condition (clamped to `±0.5`), which adjusts pace more gently. For example, `0.5` slows speech by roughly 15–20% rather than halving the speed, which many listeners find close to a comfortable everyday reading pace.
+
+If you want a genuinely slow speaking rate (for example true `0.5×`–`0.7×`) without artifacts, switch to **Kokoro** or **Kitten TTS 2 Mini**.
+
+---
+
 ## Troubleshooting
 
 | Issue | Fix |
@@ -136,6 +147,15 @@ ReadOut 是一款免安装的 Windows 10/11（64 位）离线英文朗读与文�
 - **Kokoro 82M fp32**（28 个英美音色；`auto` 模式首次加载会自动对比 DirectML 与 CPU 速度并选用更快后端，也可在 **Device** 菜单手动指定 DirectML 或 CPU）。
 - **Kitten TTS 2 Mini (int8)**（82.7 MB int8 ONNX，纯 ONNX Runtime CPU 推理，11 个英文音色，Apache-2.0，切换时按需下载）。
 - **Phonon 13.3M / Phonon 40M**（可选，CC BY-NC 4.0 非商用且 Hugging Face 需同意协议；不会自动下载，选择后会弹出协议与下载/导入提示，可在同意协议后设置 `HF_TOKEN` 下载或手动下载后通过 **Import model files from folder...** 导入）。
+
+### 朗读速度
+
+托盘菜单和 `config.json` 里的 **Speed** 对各引擎共用，但底层控速方式不同。
+
+- **Kokoro** 和 **Kitten TTS 2 Mini** 使用原生语速倍率：`0.5` 大约是半速，`2.0` 大约是两倍速。
+- **Phonon**（31M、13.3M、40M）没有真正的倍率控制，而是使用模型自带的 `duration_delta` 条件（限制在 `±0.5`），调速更温和。例如 `0.5` 大约只放慢 15–20%，而不是减半，很多人觉得这接近日常舒适的朗读速度。
+
+如果需要真正的慢速（例如真正的 `0.5×`–`0.7×`）且不想出现伪影，建议改用 **Kokoro** 或 **Kitten TTS 2 Mini**。
 
 ### 贡献者
 
