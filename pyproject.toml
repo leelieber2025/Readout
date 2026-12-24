@@ -23,6 +23,7 @@ test = [
     "pypdfium2",
     "truststore",
     "certifi",
+    "kitten-text-processing==0.1.0",
 ]
 windows = [
     "numpy==2.5.5",

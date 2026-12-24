@@ -52,7 +52,7 @@ class ConversionIncomplete(RuntimeError):
 
 
 # Raise this when the audio made from the same text and settings changes.
-_AUDIO_VERSION = 1
+_AUDIO_VERSION = 2
 # Give up on a document after this many chapters fail in a row.
 _MAX_CONSECUTIVE_FAILURES = 3
 
