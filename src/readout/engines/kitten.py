@@ -21,7 +21,7 @@ from typing import Iterator
 
 import numpy as np
 
-from readout.engines.base import AudioChunk, VoiceInfo
+from readout.engines.base import AudioChunk, VoiceInfo, pause_seconds
 from readout.logutil import get_logger
 
 SAMPLE_RATE = 24000
@@ -137,10 +137,13 @@ def normalize_kitten_text(text: str) -> str:
         return ""
     try:
         from kitten_text_processing import normalize_text
-
-        cleaned = normalize_text(cleaned, lang="en")
-    except Exception:
-        pass
+    except ImportError:
+        normalize_text = None
+    if normalize_text is not None:
+        try:
+            cleaned = normalize_text(cleaned, locale="en-US")
+        except Exception as exc:
+            get_logger().warning("kitten-text-processing failed: %s", exc)
     cleaned = (
         cleaned.replace("’", "'")
         .replace("‘", "'")
@@ -391,6 +394,7 @@ class KittenEngine:
             len(phoneme_chunks),
         )
         gap = np.zeros(int(GAP_S * SAMPLE_RATE), dtype=np.float32)
+        parts: list[np.ndarray] = []
         for index, phonemes in enumerate(phoneme_chunks):
             if stop.is_set():
                 return
@@ -412,6 +416,14 @@ class KittenEngine:
             samples = _postprocess_waveform(wav, dur, keep_start=(index == 0))
             if samples.size == 0:
                 continue
-            if index > 0 and gap.size > 0:
-                samples = np.concatenate([gap, samples])
-            yield AudioChunk(samples=samples, sample_rate=SAMPLE_RATE)
+            if parts and gap.size > 0:
+                parts.append(gap)
+            parts.append(samples)
+        if not parts:
+            return
+        audio = parts[0] if len(parts) == 1 else np.concatenate(parts)
+        silence = int(pause_seconds(text) / rate * SAMPLE_RATE)
+        if silence > 0:
+            audio = np.concatenate([audio, np.zeros(silence, dtype=np.float32)])
+        # Hand over a finished sentence even after a stop: the caller may cache it.
+        yield AudioChunk(samples=audio, sample_rate=SAMPLE_RATE)

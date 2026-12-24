@@ -301,14 +301,14 @@ class App:
         )
 
     def _speak(self, text: str) -> None:
-        from readout.models import engine_ready
+        from readout.models import engine_ready, engine_weights_ready
 
         engine_name = self.config.engine
         voice = self.config.voice_for(engine_name)
         if not engine_ready(self.home, engine_name):
             if self._models_lock.locked():
                 self._notify(f"Downloading {engine_name} model, please wait...")
-            elif engine_name in OPTIONAL_ENGINES:
+            elif engine_name in OPTIONAL_ENGINES and not engine_weights_ready(self.home, engine_name):
                 if self._confirm_optional_download(engine_name):
                     self._async("readout-models", lambda: self._download_models(engines=(engine_name,)))
             else:
@@ -387,10 +387,16 @@ class App:
         self._speak(cleaned)
 
     def set_engine(self, name: str) -> None:
-        from readout.models import engine_ready
+        from readout.models import engine_ready, engine_weights_ready
 
         if name == self.config.engine:
             return
+        if name in OPTIONAL_ENGINES and not engine_weights_ready(self.home, name):
+            if not self._confirm_optional_download(name):
+                self._notify(
+                    f"Kept {self.config.engine} (import {name} files later via Models -> Import model files from folder...)"
+                )
+                return
         self.speaker.stop()
         self.config.engine = name
         self._save()
@@ -402,15 +408,8 @@ class App:
         gc.collect()
         self._update_menu()
         if not engine_ready(self.home, name):
-            if name in OPTIONAL_ENGINES:
-                if self._confirm_optional_download(name):
-                    self._notify(f"Engine: {name} (downloading model...)")
-                    self._async(f"readout-models-{name}", lambda: self._download_models(engines=(name,)))
-                else:
-                    self._notify(f"Engine: {name} (not downloaded — import files or set HF_TOKEN)")
-            else:
-                self._notify(f"Engine: {name} (downloading model...)")
-                self._async(f"readout-models-{name}", lambda: self._download_models(engines=(name,)))
+            self._notify(f"Engine: {name} (downloading model...)")
+            self._async(f"readout-models-{name}", lambda: self._download_models(engines=(name,)))
         else:
             self._notify(f"Engine: {name}")
 
@@ -550,23 +549,29 @@ class App:
         if not self._models_lock.acquire(blocking=False):
             self._notify("A model download or import is already in progress")
             return
-        from readout.models import import_model_folder
+        from readout.models import engine_weights_ready, import_model_folder, phonon_voices_ready
 
         next_engines: tuple[str, ...] = ()
+        need_voices_for: list[str] = []
         try:
             folder = choose_folder("Choose a folder that contains model files")
             # No early return: engines queued meanwhile are started below.
             if folder is not None:
                 copied = import_model_folder(folder, self.home)
                 self._notify("Imported " + ", ".join(copied))
+                for opt in ("phonon13", "phonon40"):
+                    if any(item.startswith(f"{opt}/") for item in copied):
+                        if engine_weights_ready(self.home, opt) and not phonon_voices_ready(self.home):
+                            need_voices_for.append(opt)
         except Exception as exc:
             get_logger().exception("model import failed")
             self._notify(f"Model import failed: {exc}")
         finally:
             next_engines = self._release_models()
             self._refresh_model_status()
-        if next_engines:
-            self._download_models(force=False, engines=next_engines)
+        to_fetch = tuple(dict.fromkeys([*next_engines, *need_voices_for]))
+        if to_fetch:
+            self._download_models(force=False, engines=to_fetch)
 
     def _remember_output_dir(self, folder: Path) -> None:
         self.config.convert_output_dir = str(folder)
@@ -713,10 +718,10 @@ class App:
         except OSError:
             logger.exception("could not refresh the Windows Run key")
         try:
-            from readout.models import engine_ready
+            from readout.models import engine_weights_ready
 
-            if self.config.engine in OPTIONAL_ENGINES and not engine_ready(self.home, self.config.engine):
-                # Never auto-download non-commercial / gated engines silently on startup.
+            if self.config.engine in OPTIONAL_ENGINES and not engine_weights_ready(self.home, self.config.engine):
+                # Never auto-download non-commercial / gated weights silently on startup.
                 self._refresh_model_status()
             else:
                 self._download_models(force=False, engines=(self.config.engine,))
@@ -938,8 +943,14 @@ class App:
             checked=lambda _item: self.startup_enabled(),
         )
         def _repair_current() -> None:
+            from readout.models import engine_weights_ready
+
             current = self.config.engine
-            if current in OPTIONAL_ENGINES and not self._confirm_optional_download(current):
+            if (
+                current in OPTIONAL_ENGINES
+                and not engine_weights_ready(self.home, current)
+                and not self._confirm_optional_download(current)
+            ):
                 return
             self._download_models(True, engines=(current,))
 

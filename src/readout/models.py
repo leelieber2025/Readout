@@ -171,13 +171,15 @@ def catalog_ok(home: Path, *, use_cache: bool = True) -> bool:
     )
 
 
-def engine_ready(home: Path, engine: str) -> bool:
+def phonon_voices_ready(home: Path) -> bool:
+    """True when the shared public Phonon English voice catalog and embeddings are ready."""
+    return catalog_ok(home) and all(file_ok(home, item) for item in _phonon_voice_pins())
+
+
+def engine_weights_ready(home: Path, engine: str) -> bool:
+    """True when the engine's own pinned model files are present and verified."""
     root = models_dir(home)
-    if engine == "phonon":
-        return catalog_ok(home) and (root / "phonon" / "model.q8.gguf").is_file() and all(
-            file_ok(home, item) for item in _pins("phonon")
-        )
-    if engine in {"phonon13", "phonon40"}:
+    if engine in {"phonon", "phonon13", "phonon40"}:
         return (root / engine / "model.q8.gguf").is_file() and all(
             file_ok(home, item) for item in _pins(engine)
         )
@@ -192,6 +194,16 @@ def engine_ready(home: Path, engine: str) -> bool:
             and (root / "kitten" / "vocab.json").is_file()
             and all(file_ok(home, item) for item in _pins("kitten"))
         )
+    return False
+
+
+def engine_ready(home: Path, engine: str) -> bool:
+    if engine == "phonon":
+        return catalog_ok(home) and engine_weights_ready(home, "phonon")
+    if engine in {"phonon13", "phonon40"}:
+        return engine_weights_ready(home, engine) and phonon_voices_ready(home)
+    if engine in {"kokoro", "kitten"}:
+        return engine_weights_ready(home, engine)
     return False
 
 
@@ -210,6 +222,8 @@ def status_lines(home: Path) -> list[str]:
         ok = engine_ready(home, engine)
         if ok:
             state = "ready"
+        elif engine in {"phonon13", "phonon40"} and engine_weights_ready(home, engine):
+            state = "voices missing"
         elif ready == 0:
             state = "not downloaded (optional)" if engine in OPTIONAL_ENGINES else "not downloaded"
         else:
@@ -371,7 +385,9 @@ def ensure_models(
         logger.info("downloading %s", item.relpath)
         downloaded = True
         try:
-            if item.sha256:
+            notice = engine_notice(item.engine)
+            gated = bool(notice and notice.gated)
+            if item.sha256 and not gated:
                 download_verified(item.url, dest, item.sha256, progress, cancel)
             else:
                 download_verified(
@@ -381,6 +397,7 @@ def ensure_models(
                     progress,
                     cancel,
                     expected_size=item.size,
+                    send_auth=gated,
                 )
             # Prime hash cache after verified download.
             file_ok(home, item, use_cache=False)

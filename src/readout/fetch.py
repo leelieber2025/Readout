@@ -34,6 +34,23 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _origin(url: str) -> tuple[str, str, int | None]:
+    parsed = urllib.parse.urlsplit(url)
+    return (parsed.scheme.lower(), (parsed.hostname or "").lower(), parsed.port)
+
+
+class _StripAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Drop Authorization whenever a redirect crosses scheme, host, or port."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and _origin(req.full_url) != _origin(newurl):
+            new_req.remove_header("Authorization")
+            new_req.headers.pop("Authorization", None)
+            new_req.unredirected_hdrs.pop("Authorization", None)
+        return new_req
+
+
 def _opener() -> urllib.request.OpenerDirector:
     # ProxyHandler() with no args reads http_proxy / https_proxy / no_proxy.
     # The context keeps verification on: truststore (OS store) or certifi.
@@ -42,6 +59,7 @@ def _opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(
         urllib.request.ProxyHandler(proxies),
         urllib.request.HTTPSHandler(context=ssl_context()),
+        _StripAuthRedirectHandler(),
     )
 
 
@@ -68,6 +86,7 @@ def download_verified(
     retries: int = 4,
     *,
     expected_size: int | None = None,
+    send_auth: bool = False,
 ) -> None:
     """Download ``url`` to ``dest``, resuming a ``.part`` file, then verify SHA-256 or size."""
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -88,7 +107,7 @@ def download_verified(
         if cancel is not None and cancel.is_set():
             raise _CancelledError(f"download cancelled: {dest.name}")
         try:
-            _transfer(url, part, progress, cancel)
+            _transfer(url, part, progress, cancel, send_auth=send_auth)
             if expected:
                 digest = sha256_file(part)
                 if digest != expected:
@@ -124,12 +143,20 @@ def download_verified(
     raise DownloadError(f"download failed for {dest.name}: {last}")
 
 
-def _transfer(url: str, part: Path, progress: Progress | None, cancel) -> None:
+def _transfer(
+    url: str,
+    part: Path,
+    progress: Progress | None,
+    cancel,
+    *,
+    send_auth: bool = False,
+) -> None:
     existing = part.stat().st_size if part.is_file() else 0
     headers = {"User-Agent": USER_AGENT}
-    token = _hf_token_for(url)
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    if send_auth:
+        token = _hf_token_for(url)
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
     if existing:
         headers["Range"] = f"bytes={existing}-"
     request = urllib.request.Request(url, headers=headers)

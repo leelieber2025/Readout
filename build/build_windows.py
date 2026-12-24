@@ -175,6 +175,13 @@ def _trim_site(site: Path) -> None:
             if test_dir.is_dir():
                 removed_bytes += sum(f.stat().st_size for f in test_dir.rglob("*") if f.is_file())
                 shutil.rmtree(test_dir, ignore_errors=True)
+    # Keep only English normalization data for kitten-text-processing (~0.8 MB vs ~15 MB).
+    ktp_data = site / "kitten_text_processing" / "data"
+    if ktp_data.is_dir():
+        for lang_dir in list(ktp_data.iterdir()):
+            if lang_dir.is_dir() and lang_dir.name != "en":
+                removed_bytes += sum(f.stat().st_size for f in lang_dir.rglob("*") if f.is_file())
+                shutil.rmtree(lang_dir, ignore_errors=True)
     for path in list(site.rglob("*")):
         if path.is_dir() and path.name == "__pycache__":
             shutil.rmtree(path, ignore_errors=True)

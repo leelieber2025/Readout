@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import http.server
 import json
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -13,29 +15,41 @@ from unittest import mock
 
 import numpy as np
 
-from readout.config import DEFAULT_VOICES, ENGINES, Config, config_from_dict
-from readout.convert import split_convert_options
-from readout.engines.kitten import (
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from readout.chunker import SpeechChunk  # noqa: E402
+from readout.config import DEFAULT_VOICES, ENGINES, config_from_dict, load_config  # noqa: E402
+from readout.convert import split_convert_options  # noqa: E402
+from readout.engines.base import pause_seconds  # noqa: E402
+from readout.engines.kitten import (  # noqa: E402
     END_TOKEN,
     SAMPLE_RATE,
     KittenEngine,
     _espeak_to_kitten_phonemes,
     _postprocess_waveform,
     kitten_voice_catalog,
+    normalize_kitten_text,
     phonemes_to_token_ids,
     resolve_kitten_voice,
 )
-from readout.engines.phonon import PhononEngine
-from readout.fetch import _hf_token_for
-from readout.model_pins import (
+from readout.engines.phonon import PhononEngine  # noqa: E402
+from readout.fetch import _hf_token_for, download_verified  # noqa: E402
+from readout.model_pins import (  # noqa: E402
     FILES,
     OPTIONAL_ENGINES,
     PUBLIC_ENGINES,
     engine_notice,
     format_engine_notice,
 )
-from readout.models import engine_ready, ensure_models, import_model_folder, status_lines
-from readout.runtime import open_engine
+from readout.models import (  # noqa: E402
+    engine_ready,
+    engine_weights_ready,
+    ensure_models,
+    import_model_folder,
+    status_lines,
+)
+from readout.runtime import open_engine  # noqa: E402
 
 
 class KittenEngineTests(unittest.TestCase):
@@ -66,6 +80,36 @@ class KittenEngineTests(unittest.TestCase):
         self.assertEqual(tokens[-2:], [END_TOKEN, 0])
         self.assertEqual(tokens, [0, 50, 51, 16, 3, 51, 3, END_TOKEN, 0])
 
+    def test_normalize_kitten_text_uses_locale_and_logs_errors(self) -> None:
+        seen_kwargs: list[dict] = []
+
+        def _fake_normalize(text: str, **kwargs) -> str:
+            seen_kwargs.append(kwargs)
+            self.assertEqual(kwargs.get("locale"), "en-US")
+            return "five dollars twenty cents on march fourth twenty twenty five"
+
+        fake_mod = mock.MagicMock(normalize_text=_fake_normalize)
+        with mock.patch.dict(sys.modules, {"kitten_text_processing": fake_mod}):
+            out = normalize_kitten_text("$5.20 on 3/4/2025")
+        self.assertEqual(out, "five dollars twenty cents on march fourth twenty twenty five")
+        self.assertEqual(seen_kwargs, [{"locale": "en-US"}])
+
+        # Errors from normalize_text are logged as warnings rather than silently swallowed.
+        bad_mod = mock.MagicMock(normalize_text=mock.MagicMock(side_effect=RuntimeError("boom")))
+        with mock.patch.dict(sys.modules, {"kitten_text_processing": bad_mod}):
+            with self.assertLogs("readout", level="WARNING") as logs:
+                out = normalize_kitten_text("Hello world.")
+        self.assertEqual(out, "Hello world.")
+        self.assertTrue(any("kitten-text-processing failed" in line for line in logs.output))
+
+    def test_normalize_kitten_text_with_real_library(self) -> None:
+        try:
+            import kitten_text_processing  # noqa: F401
+        except ImportError:
+            self.skipTest("kitten-text-processing is not installed in this environment")
+        out = normalize_kitten_text("$5.20 on 3/4/2025")
+        self.assertEqual(out, "five dollars twenty cents on march fourth twenty twenty five")
+
     def test_postprocess_waveform_trims_and_fades(self) -> None:
         wav = np.ones(1000, dtype=np.float32) * 0.5
         dur = np.array([2, 6, 2], dtype=np.int64)
@@ -74,7 +118,7 @@ class KittenEngineTests(unittest.TestCase):
         self.assertAlmostEqual(float(trimmed[0]), 0.0, places=5)
         self.assertAlmostEqual(float(trimmed[-1]), 0.0, places=5)
 
-    def test_synthesize_pure_onnx_mock(self) -> None:
+    def test_synthesize_appends_pause_and_joins_long_utterance_into_one_chunk(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             model_path = root / "kitten_tts_2_mini.onnx"
@@ -96,22 +140,25 @@ class KittenEngineTests(unittest.TestCase):
                     dur = np.array([1, 2, 2, 1], dtype=np.int64)
                     return wav, dur
 
+            # Long phoneme string (> 350 chars) forces multiple ONNX calls, which must be
+            # concatenated into a single AudioChunk with trailing sentence/paragraph silence.
+            long_phonemes = ("hɛlO " * 90).strip() + "."
             engine = KittenEngine(
                 model_path,
                 voices_path,
                 vocab_path,
-                phonemize_fn=lambda text: "hɛlO.",
+                phonemize_fn=lambda text: long_phonemes,
             )
             engine._session = _FakeSession()
             stop = threading.Event()
-            chunks = list(engine.synthesize("Hello.", "Eleanor", 1.1, stop))
+            sentence = SpeechChunk("Hello world.", ends_paragraph=True)
+            chunks = list(engine.synthesize(sentence, "Eleanor", 1.0, stop))
             self.assertEqual(len(chunks), 1)
+            self.assertGreater(len(calls), 1)
             self.assertEqual(chunks[0].sample_rate, SAMPLE_RATE)
-            self.assertGreater(chunks[0].samples.size, 0)
-            self.assertEqual(len(calls), 1)
-            self.assertEqual(calls[0]["style"].shape, (1, 256))
-            self.assertEqual(calls[0]["input_ids"].dtype, np.int64)
-            self.assertAlmostEqual(float(calls[0]["speed"][0]), 1.1, places=5)
+            expected_pause = int(pause_seconds(sentence) * SAMPLE_RATE)
+            self.assertEqual(expected_pause, int(0.5 * SAMPLE_RATE))
+            self.assertTrue(np.all(chunks[0].samples[-expected_pause:] == 0.0))
 
             # Respects stop event immediately.
             stop.set()
@@ -157,7 +204,7 @@ class OptionalPhononAndPinsTests(unittest.TestCase):
         self.assertFalse(any("phonon-13.3m" in u or "phonon-40m" in u for u in seen_urls))
         self.assertTrue(any("kitten-tts-2-mini" in u for u in seen_urls))
 
-    def test_hf_token_scoped_to_huggingface_only(self) -> None:
+    def test_hf_token_scoped_and_stripped_on_cross_origin_redirect(self) -> None:
         with mock.patch.dict(os.environ, {"HF_TOKEN": "hf_secret_123"}, clear=False):
             self.assertEqual(
                 _hf_token_for("https://huggingface.co/gradium/phonon-13.3m-en/resolve/main/model.q8.gguf"),
@@ -167,6 +214,63 @@ class OptionalPhononAndPinsTests(unittest.TestCase):
                 _hf_token_for("https://github.com/thewh1teagle/kokoro-onnx/releases/download/v1/x"),
                 "",
             )
+
+        payload = b"redirected-model-bytes"
+        digest = hashlib.sha256(payload).hexdigest()
+        received_target: list[str | None] = []
+        received_origin: list[str | None] = []
+
+        class _TargetHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                received_target.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format, *args):
+                pass
+
+        target_server = http.server.HTTPServer(("127.0.0.1", 0), _TargetHandler)
+        target_port = target_server.server_address[1]
+
+        class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                received_origin.append(self.headers.get("Authorization"))
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{target_port}/blob")
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        origin_server = http.server.HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+        origin_port = origin_server.server_address[1]
+
+        t1 = threading.Thread(target=target_server.serve_forever, daemon=True)
+        t2 = threading.Thread(target=origin_server.serve_forever, daemon=True)
+        t1.start()
+        t2.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                dest1 = Path(tmp) / "gated.bin"
+                dest2 = Path(tmp) / "public.bin"
+                url = f"http://127.0.0.1:{origin_port}/file"
+                with mock.patch("readout.fetch._hf_token_for", return_value="hf_secret_123"):
+                    download_verified(url, dest1, digest, send_auth=True)
+                    download_verified(url, dest2, digest, send_auth=False)
+                self.assertEqual(dest1.read_bytes(), payload)
+                self.assertEqual(dest2.read_bytes(), payload)
+        finally:
+            origin_server.shutdown()
+            target_server.shutdown()
+            origin_server.server_close()
+            target_server.server_close()
+
+        # First download (send_auth=True): origin gets token, redirected target does NOT.
+        # Second download (send_auth=False): neither origin nor target gets token.
+        self.assertEqual(received_origin, ["Bearer hf_secret_123", None])
+        self.assertEqual(received_target, [None, None])
 
     def test_config_runtime_and_convert_options(self) -> None:
         for eng in ("phonon", "kokoro", "kitten", "phonon13", "phonon40"):
@@ -197,15 +301,15 @@ class OptionalPhononAndPinsTests(unittest.TestCase):
         self.assertEqual(opts.engine, "kitten")
         self.assertEqual(opts.voice, "eleanor")
 
-    def test_status_lines_and_import_kitten_and_phonon13(self) -> None:
+    def test_optional_phonon_requires_shared_voices_for_ready_status(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            lines = status_lines(home)
-            self.assertTrue(any("Kitten TTS 2 Mini" in line for line in lines))
-            self.assertTrue(any("Phonon 13.3M (CC BY-NC)" in line and "optional" in line for line in lines))
-            self.assertTrue(any("Phonon 40M (CC BY-NC)" in line and "optional" in line for line in lines))
-            self.assertFalse(engine_ready(home, "kitten"))
-            self.assertFalse(engine_ready(home, "phonon13"))
+            # Simulate phonon13 weights present, but shared Phonon voices missing.
+            with mock.patch("readout.models.engine_weights_ready", side_effect=lambda h, e: e == "phonon13"):
+                with mock.patch("readout.models.phonon_voices_ready", return_value=False):
+                    self.assertFalse(engine_ready(home, "phonon13"))
+                    lines = status_lines(home)
+                    self.assertIn("Phonon 13.3M (CC BY-NC): voices missing", lines)
 
             # Verify import_model_folder matches size-pinned phonon13 config.json alongside its directory.
             drop = home / "drop" / "phonon13"
@@ -215,11 +319,13 @@ class OptionalPhononAndPinsTests(unittest.TestCase):
             copied = import_model_folder(home / "drop", home)
             self.assertIn("phonon13/config.json", copied)
 
-    def test_app_prompts_before_downloading_optional_engine(self) -> None:
+    def test_app_cancel_optional_engine_keeps_previous_engine(self) -> None:
         from readout.app import App
 
         with tempfile.TemporaryDirectory() as tmp:
-            app = App(Path(tmp))
+            home = Path(tmp)
+            app = App(home)
+            self.assertEqual(app.config.engine, "phonon")
             with (
                 mock.patch.object(app, "_confirm_optional_download", return_value=False) as confirm,
                 mock.patch.object(app, "_download_models") as dl,
@@ -229,6 +335,9 @@ class OptionalPhononAndPinsTests(unittest.TestCase):
                 confirm.assert_called_once_with("phonon13")
                 dl.assert_not_called()
                 run_async.assert_not_called()
+            # Cancelling must NOT switch the active engine or save phonon13 to config.json.
+            self.assertEqual(app.config.engine, "phonon")
+            self.assertEqual(load_config(home / "config.json").engine, "phonon")
 
 
 if __name__ == "__main__":

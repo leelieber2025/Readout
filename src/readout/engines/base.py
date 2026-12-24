@@ -7,6 +7,23 @@ from typing import Iterator, Protocol
 
 import numpy as np
 
+# Silence added after a trimmed whole-sentence synthesis (at 1x speed).
+_SENTENCE_PAUSE = 0.25
+_PARAGRAPH_PAUSE = 0.5
+_CLAUSE_PAUSE = 0.1
+
+
+def pause_seconds(text: str) -> float:
+    """Silence to leave after ``text``, from its paragraph flag and final punctuation."""
+    if getattr(text, "ends_paragraph", False):
+        return _PARAGRAPH_PAUSE
+    mark = text.rstrip().rstrip("\"'”’)]")[-1:]
+    if mark and mark in ".!?…":
+        return _SENTENCE_PAUSE
+    if mark and mark in ",;:—–":
+        return _CLAUSE_PAUSE
+    return 0.0
+
 
 @dataclass(frozen=True)
 class VoiceInfo:

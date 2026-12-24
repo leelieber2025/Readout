@@ -19,7 +19,7 @@ ReadOut's own source is under the Apache License 2.0 (see `LICENSE`). The portab
 | --- | --- |
 | `ptts` 0.8.1 (Phonon inference, Rust extension) | MIT OR Apache-2.0, as stated on the Phonon model card. Repository: https://github.com/gradium-ai/xn-ptts |
 | `kokoro-onnx` 0.6.1 | MIT. Repository: https://github.com/thewh1teagle/kokoro-onnx |
-| `kitten-text-processing` 0.1.0 | Apache-2.0 (dependency-free text normalizer for Kitten TTS 2 Mini). Repository: https://github.com/KittenML/kitten-text-processing |
+| `kitten-text-processing` 0.1.0 | Apache-2.0 AND MIT (dependency-free text normalizer for Kitten TTS 2 Mini; only English data is bundled). Repository: https://github.com/KittenML/kitten-text-processing |
 | `onnxruntime-directml` 1.24.4 | MIT |
 | `onnx` 1.23.2 and `ml_dtypes` 0.7.0 | Apache-2.0. Used only to rewrite the three DirectML-incompatible Kokoro ConvTranspose nodes into an equivalent graph. |
 | `numpy`, `pillow`, `pystray`, `attrs`, `joblib`, `typing-extensions` | Their own licenses, shipped inside each wheel's dist-info |
