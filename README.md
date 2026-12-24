@@ -10,7 +10,7 @@ A portable Windows 10/11 (64-bit) offline English text-to-speech tray app and do
 
 ## Quick Start
 
-1. Download and unzip `ReadOut-1.5.0-win-x64.zip` to a short folder path (for example `C:\Tools\ReadOut`).
+1. Download and unzip `ReadOut-1.5.1-win-x64.zip` to a short folder path (for example `C:\Tools\ReadOut`).
 2. Double-click `ReadOut.exe` (or `ReadOut.vbs` if Windows SmartScreen prompts).
 3. On first launch, ReadOut downloads and verifies the default Phonon 31M model (~75 MB) into `models/`. Progress appears on the tray icon tooltip and in `readout.log`. Switching to Kokoro 82M downloads its weights (~354 MB) on demand. After download, both engines work fully offline.
 4. Copy any English text and press **Ctrl+Alt+R** to listen.
@@ -70,9 +70,9 @@ If a conversion is cancelled or a chapter fails, the finished chapters are saved
 The **Speed** setting in the tray menu and in `config.json` is shared across engines, but the underlying pace control differs by engine.
 
 - **Kokoro** and **Kitten TTS 2 Mini** support native speaking-rate multipliers (`0.5` is roughly half speed, `2.0` is roughly double speed).
-- **Phonon** (31M, 13.3M, and 40M) does not have a true rate multiplier. It uses the model's native `duration_delta` condition (clamped to `±0.5`), which adjusts pace more gently. For example, `0.5` slows speech by roughly 15–20% rather than halving the speed, which many listeners find close to a comfortable everyday reading pace.
+- **Phonon** (31M, 13.3M, and 40M) does not have a true rate multiplier. It uses the model's native `duration_delta` condition (`-0.5` for faster speech, up to `+2.0` at `0.5`). At `0.5`, speech slows by roughly 25–33% natively without artifacts, rather than reaching true half speed.
 
-If you want a genuinely slow speaking rate (for example true `0.5×`–`0.7×`) without artifacts, switch to **Kokoro** or **Kitten TTS 2 Mini**.
+If you want a genuinely slow speaking rate (true `0.5×` half-speed), switch to **Kokoro** or **Kitten TTS 2 Mini**.
 
 ---
 
@@ -112,7 +112,7 @@ ReadOut 是一款免安装的 Windows 10/11（64 位）离线英文朗读与文�
 
 ### 快速开始
 
-1. 解压 `ReadOut-1.5.0-win-x64.zip` 到较短路径（如 `C:\Tools\ReadOut`）。
+1. 解压 `ReadOut-1.5.1-win-x64.zip` 到较短路径（如 `C:\Tools\ReadOut`）。
 2. 双击 `ReadOut.exe`（若 SmartScreen 拦截，点「更多信息 → 仍要运行」或双击 `ReadOut.vbs`）。
 3. 首次启动会自动下载并校验默认的 Phonon 31M 模型（约 75 MB）到 `models/`，托盘提示进度；切换到 Kokoro 82M 时会按需下载其模型（约 354 MB）。下载完成后均可完全离线使用。
 4. 复制英文文本后按 **Ctrl+Alt+R** 即可朗读。如遇启动异常，运行 `ReadOut-debug.bat` 查看日志 `readout.log`。
@@ -153,9 +153,9 @@ ReadOut 是一款免安装的 Windows 10/11（64 位）离线英文朗读与文�
 托盘菜单和 `config.json` 里的 **Speed** 对各引擎共用，但底层控速方式不同。
 
 - **Kokoro** 和 **Kitten TTS 2 Mini** 使用原生语速倍率：`0.5` 大约是半速，`2.0` 大约是两倍速。
-- **Phonon**（31M、13.3M、40M）没有真正的倍率控制，而是使用模型自带的 `duration_delta` 条件（限制在 `±0.5`），调速更温和。例如 `0.5` 大约只放慢 15–20%，而不是减半，很多人觉得这接近日常舒适的朗读速度。
+- **Phonon**（31M、13.3M、40M）没有真正的倍率控制，而是使用模型自带的 `duration_delta` 条件（加快为 `-0.5`，`0.5` 时最高 `+2.0`）。在 `0.5` 时，语速大约原生放慢 25–33%，不会出现伪影，但达不到真正的半速。
 
-如果需要真正的慢速（例如真正的 `0.5×`–`0.7×`）且不想出现伪影，建议改用 **Kokoro** 或 **Kitten TTS 2 Mini**。
+如果需要真正的慢速（真正的 `0.5×` 半速），建议改用 **Kokoro** 或 **Kitten TTS 2 Mini**。
 
 ### 贡献者
 

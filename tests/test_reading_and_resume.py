@@ -342,10 +342,25 @@ class SettingsTests(unittest.TestCase):
     def test_slow_presets_are_usable_by_both_engines(self) -> None:
         self.assertEqual(SPEED_PRESETS[:3], (0.5, 0.6, 0.7))
         self.assertGreaterEqual(min(SPEED_PRESETS), SPEED_MIN)
+        slow = (0.5, 0.6, 0.7, 0.75, 0.8, 0.9)
+        fast = (1.1, 1.15, 1.3, 1.5)
         for speed in SPEED_PRESETS:
             self.assertEqual(config_from_dict({"speed": speed}).speed, speed)
             self.assertEqual(effective_speed(speed), speed)
+        for speed in slow:
+            self.assertAlmostEqual(
+                speed_to_duration_delta(speed), min(2.0, (1.0 - speed) * 4.0)
+            )
+        self.assertAlmostEqual(speed_to_duration_delta(0.9), 0.4)
+        self.assertAlmostEqual(speed_to_duration_delta(0.75), 1.0)
+        self.assertAlmostEqual(speed_to_duration_delta(0.7), 1.2)
+        self.assertAlmostEqual(speed_to_duration_delta(0.5), 2.0)
+        self.assertAlmostEqual(speed_to_duration_delta(1.0), 0.0)
+        for speed in fast:
             self.assertAlmostEqual(speed_to_duration_delta(speed), 1.0 - speed)
+        self.assertAlmostEqual(speed_to_duration_delta(1.5), -0.5)
+        self.assertEqual(speed_to_duration_delta(float("nan")), 0.0)
+        self.assertEqual(speed_to_duration_delta(float("inf")), 0.0)
 
     def test_empty_hotkey_is_off_and_missing_one_is_default(self) -> None:
         config = config_from_dict({"hotkey_stop": "", "hotkey_next": None})

@@ -28,26 +28,26 @@ SPEED_MAX = 1.5
 
 
 def effective_speed(speed: float) -> float:
-    """The speed Phonon really uses. Its duration_delta stops at ±0.5."""
+    """The speed Phonon really uses. Values are kept in 0.5–1.5."""
     if not math.isfinite(float(speed)):
         return 1.0
     return min(SPEED_MAX, max(SPEED_MIN, float(speed)))
 
 
 def speed_to_duration_delta(speed: float) -> float:
-    """Map a speaking-rate multiplier onto Phonon's duration_delta.
+    """Map a speaking-rate multiplier onto Phonon's native duration_delta.
 
-    1.0 is the model's own pace. Higher speed shortens the utterance (negative
-    delta). The runtime asks for small deltas; values are clamped to ±0.5.
+    1.0 is the model's own pace. Faster speech uses a negative delta, clamped
+    at -0.5. Slower speech maps linearly up to +2.0 at 0.5. Non-finite values
+    return 0.0. This is Phonon's native condition only; audio is not
+    time-stretched.
     """
-    delta = 1.0 - float(speed)
-    if not math.isfinite(delta):
+    raw = float(speed)
+    if not math.isfinite(raw):
         return 0.0
-    if delta > 0.5:
-        return 0.5
-    if delta < -0.5:
-        return -0.5
-    return delta
+    if raw < 1.0:
+        return min(2.0, (1.0 - raw) * 4.0)
+    return max(-0.5, 1.0 - raw)
 
 
 def phonon_voice_catalog(catalog_path: Path) -> list[VoiceInfo]:
